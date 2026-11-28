@@ -42,10 +42,11 @@ import { drawFundedEmail } from '@/lib/email/templates'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-// A serverless run is stopped at 60 seconds. Paying a payee takes several
-// seconds, so a run stops starting new payments after this long and hands the
-// rest to a fresh run.
-const PAY_BUDGET_MS = 33 * 1000
+// A serverless run is stopped at 60 seconds. One payment can take up to
+// about 35 seconds in the worst case (24 waiting on the ledger, then reading
+// its history), so a run starts no new payment after 22 seconds and hands
+// the rest to a fresh run.
+const PAY_BUDGET_MS = 22 * 1000
 const MAX_HOPS = 12
 
 /**

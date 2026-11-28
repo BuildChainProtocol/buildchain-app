@@ -45,9 +45,11 @@ const usd = (n: number) => new Intl.NumberFormat('en-US', { style: 'currency', c
 const now = () => new Date().toISOString()
 // Signed for and not yet paid, or paid: these make up what the draw settles.
 const SIGNED = ['locked', 'releasing', 'failed', 'released']
-// A draw can be signed while it awaits review, and, for payees left over
-// (held, or needing a new signature), while it is approved and not yet paid.
-const SIGNABLE_DRAW = ['submitted', 'pending', 'approved']
+// A draw can be signed while it awaits review; for payees left over (held,
+// or needing a new signature) while it is approved and not yet paid; and,
+// for a payee who was on hold, after the rest of the draw has been released
+// (that payee is then paid on their own as soon as they are signed for).
+const SIGNABLE_DRAW = ['submitted', 'pending', 'approved', 'funded']
 // "Not released", written so that it also matches a draw whose state is still empty.
 const NOT_RELEASED = 'settlement_state.is.null,settlement_state.neq.released'
 
@@ -141,7 +143,7 @@ async function resetPayment(admin: any, payment: any, payload: string | null, dr
   // service did not answer) the payment stays exactly as it is. Clearing it
   // anyway is how money gets locked twice, or locked with no record.
   if (!spent && payload && !(await cancelSignRequest(payload))) return false
-  const approved = draw.status === 'approved'
+  const approved = draw.status === 'approved' || draw.status === 'funded'
   const { data: cleared } = await admin.from('draw_payments')
     .update({
       status: approved ? 'held' : 'pending', release_ticket: null, updated_at: now(),
@@ -150,7 +152,7 @@ async function resetPayment(admin: any, payment: any, payload: string | null, dr
     .eq('id', payment.id).eq('status', 'awaiting_signature').select('id')
   if (cleared?.length) {
     await admin.from('payment_signatures').delete().eq('payment_id', payment.id)
-    if (approved) { try { await finalize(admin, draw, method) } catch { /* reported when the lender next opens the draw */ } }
+    if (draw.status === 'approved') { try { await finalize(admin, draw, method) } catch { /* reported when the lender next opens the draw */ } }
   }
   return true
 }
@@ -212,18 +214,44 @@ async function openNext(admin: any, draw: any, method: 'token_escrow' | 'two_sig
         }
       }
       // Money and slots already promised on this loan, by this draw or others.
-      const busy = await loanCommitments(admin, draw.project_id, next.id)
-      let plan
-      try {
-        plan = await prepareLenderSigning({
-          method, drawRequestId: draw.id, paymentId: next.id, amountUsd: Number(next.amount),
-          lenderWallet, payee: next.wallet, loanAccount: draw.projects?.loan_account,
-          ticketsInUse: busy.tickets, committedUsd: busy.committedUsd,
-        })
-      } catch (err) {
-        if (err instanceof PayeeNotReady) { await release('held', err.message); continue }
-        throw err
+      // A two-signature payment's slot is written to the database BEFORE the
+      // lender is asked to sign, so two things being signed on one loan in
+      // the same second can never be given the same slot: the database
+      // allows one payment per slot, and each side checks the other after
+      // writing its own.
+      let plan: Awaited<ReturnType<typeof prepareLenderSigning>> | null = null
+      let notReady = ''
+      const avoid: number[] = []
+      for (let attempt = 0; attempt < 6 && !plan; attempt++) {
+        const busy = await loanCommitments(admin, draw.project_id, next.id)
+        let candidate
+        try {
+          candidate = await prepareLenderSigning({
+            method, drawRequestId: draw.id, paymentId: next.id, amountUsd: Number(next.amount),
+            lenderWallet, payee: next.wallet, loanAccount: draw.projects?.loan_account,
+            ticketsInUse: [...busy.tickets, ...avoid], committedUsd: busy.committedUsd,
+          })
+        } catch (err) {
+          if (err instanceof PayeeNotReady) { notReady = err.message; break }
+          throw err
+        }
+        if (candidate.releaseTicket == null) { plan = candidate; break }
+        const { data: reserved } = await admin.from('draw_payments')
+          .update({ release_ticket: candidate.releaseTicket, updated_at: now() })
+          .eq('id', next.id).eq('status', 'awaiting_signature').select('id')
+        // Refused: another payment holds this slot (or the claim was given up).
+        if (!reserved?.length) { avoid.push(candidate.releaseTicket); continue }
+        // A funding request (a refund, say) may have taken it a moment ago.
+        const after = await loanCommitments(admin, draw.project_id, next.id)
+        if (after.tickets.includes(candidate.releaseTicket)) {
+          await admin.from('draw_payments').update({ release_ticket: null }).eq('id', next.id).eq('status', 'awaiting_signature')
+          avoid.push(candidate.releaseTicket)
+          continue
+        }
+        plan = candidate
       }
+      if (notReady) { await release('held', notReady); continue }
+      if (!plan) throw new Error('A release slot could not be reserved for this payee just now. Try again in a moment.')
 
       const payable = rows.filter(r => r.status !== 'held' && r.status !== 'withdrawn')
       const position = payable.findIndex(r => r.id === next.id) + 1
@@ -269,6 +297,14 @@ async function openNext(admin: any, draw: any, method: 'token_escrow' | 'two_sig
     }
   }
   return null
+}
+
+/** A payee signed for on a draw that is already released is paid straight away. */
+function payLate(admin: any, drawId: string) {
+  waitUntil((async () => {
+    try { const { releaseLatePayments } = await import('@/lib/xrpl/late-payment'); await releaseLatePayments(admin, drawId) }
+    catch (err) { console.warn('[sign] late payment failed:', err instanceof Error ? err.message : err) }
+  })())
 }
 
 /**
@@ -319,7 +355,11 @@ export async function POST(_req: NextRequest, { params }: { params: { id: string
   if (!SIGNABLE_DRAW.includes(draw.status)) {
     return NextResponse.json({ error: `This draw is ${draw.status}; it can no longer be signed`, ...view(draw, rows, method) }, { status: 409 })
   }
-  if (draw.status === 'approved' && !rows.length) {
+  const late = draw.status === 'funded'
+  if (late && !leftToSign) {
+    return NextResponse.json({ method, signatureNeeded: false, state: 'locked', ...view(draw, rows, method) })
+  }
+  if ((draw.status === 'approved' || late) && !rows.length) {
     return NextResponse.json({ error: 'This draw was approved without a signature and has nothing to sign' }, { status: 409 })
   }
   if (!isXamanConfigured()) {
@@ -338,7 +378,7 @@ export async function POST(_req: NextRequest, { params }: { params: { id: string
     // back to waiting (a release that needs a new signature): it goes
     // straight to signing what is left.
     const started = rows.some(r => r.status !== 'pending' && r.status !== 'held')
-    if (!started && draw.status !== 'approved') {
+    if (!started && draw.status !== 'approved' && !late) {
       const planned = planPayees(draw)
       const net = Number(draw.net_amount ?? draw.amount)
       const total = planned.reduce((t: number, p: any) => t + p.amount, 0)
@@ -388,7 +428,7 @@ export async function POST(_req: NextRequest, { params }: { params: { id: string
         await resetPayment(admin, open, sig.payload, draw, method, true)
       } else if (Date.now() - new Date(open.updated_at).getTime() < ORPHAN_CLAIM_MS) {
         // Another call is opening this request right now (or died doing so).
-        return NextResponse.json({ method, signatureNeeded: true, state: 'checking', current: null, ...view(draw, rows, method) })
+        return NextResponse.json({ method, signatureNeeded: true, state: 'checking', preparing: true, current: null, ...view(draw, rows, method) })
       } else {
         await resetPayment(admin, open, null, draw, method, true)
       }
@@ -400,6 +440,11 @@ export async function POST(_req: NextRequest, { params }: { params: { id: string
       return NextResponse.json({ method, signatureNeeded: true, state: 'checking', current: null, ...view(draw, rows, method) })
     }
     if (!current) {
+      if (late) {
+        // Nothing left to sign on a released draw. Anything signed for is paid now.
+        if (rows.some(r => r.status === 'locked' || r.status === 'failed')) payLate(admin, draw.id)
+        return NextResponse.json({ method, signatureNeeded: false, state: 'locked', ...view(draw, rows, method) })
+      }
       if (await finalize(admin, draw, method)) {
         return NextResponse.json({ method, signatureNeeded: false, state: 'locked', ...view(draw, rows, method) })
       }
@@ -437,6 +482,9 @@ export async function GET(_req: NextRequest, { params }: { params: { id: string 
 
   const open = rows.find(r => r.status === 'awaiting_signature')
   if (!open) {
+    if (draw.status === 'funded') {
+      return NextResponse.json({ state: rows.some(r => r.status === 'pending') ? 'none' : 'locked', current: null, ...view(draw, rows, method) })
+    }
     if (draw.settlement_state === 'locked') return NextResponse.json({ state: 'locked', current: null, ...view(draw, rows, method) })
     try {
       if (draw.settlement_state === 'awaiting_lender_signature' && SIGNABLE_DRAW.includes(draw.status) && await finalize(admin, draw, method)) {
@@ -451,7 +499,7 @@ export async function GET(_req: NextRequest, { params }: { params: { id: string 
   const age = Date.now() - new Date(open.updated_at).getTime()
   if (!sig?.payload) {
     // Its request is still being created by another call (or that call died).
-    if (age < ORPHAN_CLAIM_MS) return NextResponse.json({ state: 'waiting', note: 'Preparing the request', ...view(draw, rows, method) })
+    if (age < ORPHAN_CLAIM_MS) return NextResponse.json({ state: 'waiting', preparing: true, ...view(draw, rows, method) })
     await resetPayment(admin, open, null, draw, method, true)
     return NextResponse.json({ state: 'none', current: null, ...view(draw, await payments(admin, draw.id), method) })
   }
@@ -511,11 +559,15 @@ export async function GET(_req: NextRequest, { params }: { params: { id: string 
       return NextResponse.json({ state: 'none', current: null, ...view(draw, await payments(admin, draw.id), method) })
     }
 
+    // On a draw that is already released, this payee is paid now.
+    if (draw.status === 'funded') payLate(admin, draw.id)
+
     // On to the next payee, if any.
     const current = await openNext(admin, draw, method, lenderWallet)
     rows = await payments(admin, draw.id)
     if (current === 'busy') return NextResponse.json({ state: 'waiting', ...view(draw, rows, method) })
     if (current) return NextResponse.json({ state: 'waiting', advanced: true, current, ...view(draw, rows, method) })
+    if (draw.status === 'funded') return NextResponse.json({ state: 'locked', current: null, ...view(draw, rows, method) })
     if (await finalize(admin, draw, method)) return NextResponse.json({ state: 'locked', current: null, ...view(draw, rows, method) })
     return NextResponse.json({ state: 'none', current: null, ...view(draw, rows, method) })
   } catch (err) {

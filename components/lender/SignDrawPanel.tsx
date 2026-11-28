@@ -153,6 +153,7 @@ export default function SignDrawPanel({ drawId, onApprove, onClose }: {
   const [cancelAfter, setCancelAfter] = useState<string | null>(null)
   const [showQr, setShowQr] = useState(false)
   const [confirming, setConfirming] = useState(false)   // signed; the ledger has not confirmed it yet
+  const [preparing, setPreparing] = useState(false)     // a request is being prepared; nothing is signed
   const [moved, setMoved] = useState('')                // "Signed for A. Next: B."
   const [pausedFor, setPausedFor] = useState('')        // the payee whose request was declined / expired
   const [error, setError] = useState('')
@@ -220,6 +221,7 @@ export default function SignDrawPanel({ drawId, onApprove, onClose }: {
       return
     }
     // Already signed earlier: go straight to confirming it, never to a second signature.
+    setPreparing(!!json.preparing)
     if (json.state === 'checking' || !json.current) { show(null); go('checking'); return }
     show(json.current as Current)
     go('waiting')
@@ -273,6 +275,7 @@ export default function SignDrawPanel({ drawId, onApprove, onClose }: {
             break
           case 'waiting': {
             setConfirming(!!json.note)
+            setPreparing(!!json.preparing)
             if (json.current) {
               // The previous payee was just confirmed: this is the next payee's request.
               const next = json.current as Current
@@ -522,7 +525,9 @@ export default function SignDrawPanel({ drawId, onApprove, onClose }: {
 
                     <div className="mt-4 flex items-center gap-1.5 text-xs" role="status" aria-live="polite" style={{ color: 'var(--bc-muted)' }}>
                       <Loader2 size={12} className="animate-spin shrink-0" />
-                      {waitingOnLedger ? 'Confirming your signature on the ledger' : 'Waiting for your signature'}
+                      {preparing
+                        ? 'Preparing the request for this payee. Nothing is signed yet. If this does not change within a minute, an earlier request is being cleared, which can take up to 30 minutes: close this and open the draw again later.'
+                        : waitingOnLedger ? 'Confirming your signature on the ledger' : 'Waiting for your signature'}
                     </div>
                   </>
                 )}

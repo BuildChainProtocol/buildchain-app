@@ -138,6 +138,25 @@ export async function GET(req: NextRequest) {
       }
     }
 
+    //    A payee signed for after its draw was released, and not yet paid.
+    {
+      const { data: late } = await db.from('draw_payments')
+        .select('draw_request_id, draw_requests!inner ( request_number, status )')
+        .in('status', ['locked', 'failed', 'releasing']).eq('draw_requests.status', 'funded').lt('updated_at', old(10)).limit(20)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const ids = Array.from(new Set(((late ?? []) as any[]).map(p => p.draw_request_id as string)))
+      const { releaseLatePayments } = await import('@/lib/xrpl/late-payment')
+      for (const id of ids) {
+        if (!timeLeft()) { problems.push('Some payees signed for after their draw was released are still waiting to be paid; they are first in line tomorrow'); break }
+        try {
+          const r = await releaseLatePayments(db, id)
+          if (r.paid) fixed.push(`${r.paid} payee(s) who had been on hold were paid`)
+        } catch (err) {
+          problems.push(`A payee who had been on hold could not be paid (${err instanceof Error ? err.message.slice(0, 100) : 'error'})`)
+        }
+      }
+    }
+
     // c. Signatures and funding requests that have been open too long.
     //    A payee still to be signed for is told by its own payment row.
     const { data: stale } = await db.from('draw_payments')

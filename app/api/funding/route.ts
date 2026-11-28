@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { waitUntil } from '@vercel/functions'
 import { Wallet, xrpToDrops } from 'xrpl'
 import { COMMITTED_STATUSES, loanCommitments } from '@/lib/loan-commitments'
-import { createSignRequest, getSignResult, isXamanConfigured } from '@/lib/xaman'
+import { cancelSignRequest, createSignRequest, getSignResult, isXamanConfigured } from '@/lib/xaman'
 import { getConnectedClient } from '@/lib/xrpl/client'
 import { isTokenMethod, settlementToken } from '@/lib/xrpl/release'
 import {
@@ -265,7 +265,22 @@ export async function POST(req: NextRequest) {
       project_id: project.id, draw_request_id: payment?.draw_request_id ?? null, kind, amount,
       txjson, payload: request.uuid, requested_by: userId, payment_id: payment?.id ?? null,
     }).select('id').single()
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+    if (error) {
+      await cancelSignRequest(request.uuid)
+      return NextResponse.json({ error: error.message }, { status: 500 })
+    }
+    // This request's slot is now on record. If a payment being signed took
+    // the same slot in the same moment, step back: the payment keeps it.
+    const slot = Number((txjson as any)?.TicketSequence)
+    if (Number.isFinite(slot) && slot > 0) {
+      const { count: clash } = await admin.from('draw_payments').select('id', { count: 'exact', head: true })
+        .eq('project_id', project.id).eq('release_ticket', slot).in('status', HELD_BY_LENDER)
+      if (clash) {
+        await cancelSignRequest(request.uuid)
+        await admin.from('settlement_requests').update({ state: 'failed', completed_at: new Date().toISOString(), error: 'Its slot was taken by a payment being signed at the same moment. Nothing moved.' }).eq('id', row.id)
+        return NextResponse.json({ error: 'A payment on this loan was being signed at the same moment. Nothing moved. Please try again.' }, { status: 409 })
+      }
+    }
     return NextResponse.json({ requestId: row.id, qrPng: request.qrPng, url: request.url, pushed: request.pushed, instruction })
   } catch (err) {
     return NextResponse.json({ error: err instanceof Error ? err.message.slice(0, 300) : 'Ledger error' }, { status: 409 })

@@ -249,6 +249,46 @@ export function buildPaymentsRows(
   return [...map.values()]
 }
 
+// A release notice has the same id every time it is sent for the same draw
+// (and payee), so one sent again after a failure is recognisably the same.
+function stableId(...parts: Array<string | number | null>): string {
+  const h = crypto.createHash('sha256').update(parts.join('|')).digest('hex')
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`
+}
+
+/**
+ * payment_confirmed for one payee paid after the rest of its draw (it was on
+ * hold when the draw was released). Same shape and same stable id as the
+ * notices sent with a release, plus `late: true`.
+ */
+export async function sendLatePaymentConfirmed(opts: {
+  bcDrawId: string
+  payment: BBPaymentRow
+  confirmedAt: string
+  /** the draw's total actually paid, now including this payee */
+  releasedAmount: number | null
+}): Promise<boolean> {
+  const p = opts.payment
+  const sent = await sendBuildingBlockWebhook({
+    event:           'payment_confirmed',
+    event_id:        stableId('payment_confirmed', opts.bcDrawId, p.bb_pay_app_id ?? p.sub_code ?? p.tx_hash),
+    bc_draw_id:      opts.bcDrawId,
+    bb_pay_app_id:   p.bb_pay_app_id,
+    sub_code:        p.sub_code,
+    sub_name:        p.sub_name,
+    amount:          p.amount,
+    status:          p.status,
+    tx_hash:         p.tx_hash,
+    wallet:          p.wallet,
+    ledger_index:    p.ledger_index,
+    confirmed_at:    opts.confirmedAt,
+    trigger:         'orchestrator',
+    late:            true,
+    released_amount: opts.releasedAmount,
+  })
+  return sent.ok
+}
+
 /**
  * escrow_released (with payments[]) and then one payment_confirmed per paid
  * payee (held payees get none — nothing was paid to them).
@@ -277,13 +317,6 @@ export async function sendEscrowReleasedWebhooks(opts: {
     ledgerIndex:       null,
   })
 
-  // A release notice has the same id every time it is sent for the same
-  // draw (and payee), so one sent again after a failure is recognisably the
-  // same notice.
-  const stableId = (...parts: Array<string | number | null>) => {
-    const h = crypto.createHash('sha256').update(parts.join('|')).digest('hex')
-    return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`
-  }
   const released = await sendBuildingBlockWebhook({
     event:              'escrow_released',
     event_id:           stableId('escrow_released', opts.bcDrawId),

@@ -142,7 +142,9 @@ export async function submitAndConfirm(client: Client, txBlob: string): Promise<
     throw new Error(`${first}: ${r.engine_result_message ?? 'transaction was not accepted'}`)
   }
   const hash = r.tx_json.hash
-  for (let i = 0; i < 30; i++) {
+  // The ledger closes every few seconds. 24 seconds is several closes; past
+  // that the caller decides from the ledger's history, never by waiting on.
+  for (let i = 0; i < 16; i++) {
     await new Promise(res => setTimeout(res, 1500))
     try {
       const tx = await client.request({ command: 'tx', transaction: hash })

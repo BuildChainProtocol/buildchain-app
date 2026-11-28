@@ -38,6 +38,11 @@ export async function recordFeeAccrual(draw: {
   settlement_method?: string | null
   /** when the draw was released; the fee line carries the same moment */
   funded_at?: string | null
+}, late?: {
+  /** a payee paid after the rest of the draw: its own fee line, on its own amount */
+  paymentId: string
+  amount: number
+  releasedAt: string
 }): Promise<void> {
   try {
     const url = process.env.NEXT_PUBLIC_SUPABASE_URL
@@ -50,7 +55,7 @@ export async function recordFeeAccrual(draw: {
     const terms = (project as any)?.lenders
     // The Terms promise no fee applies until the lender has agreed to it.
     const agreed = terms?.fee_terms_version === FEE_TERMS_VERSION && !!terms?.fee_terms_accepted_at
-    const released = Number(draw.settlement_amount ?? draw.net_amount ?? draw.amount)
+    const released = late ? Number(late.amount) : Number(draw.settlement_amount ?? draw.net_amount ?? draw.amount)
     const testnet = isTestnet()
     const active = process.env.PROTOCOL_FEES_ACTIVE === 'true'
     // "The first draw is free": the first real (mainnet) draw released for a
@@ -63,11 +68,12 @@ export async function recordFeeAccrual(draw: {
       firstDraw = (count ?? 0) === 0
     }
     const waived = testnet || !active || !agreed || firstDraw
-    const { error: feeErr } = await supabase.from('fee_accruals').upsert({
+    const { error: feeErr } = await supabase.from('fee_accruals').insert({
       draw_request_id: draw.id,
+      ...(late ? { payment_id: late.paymentId } : {}),
       project_id: draw.project_id,
       lender_id: project?.lender_id ?? null,
-      released_at: draw.funded_at ?? new Date().toISOString(),
+      released_at: late?.releasedAt ?? draw.funded_at ?? new Date().toISOString(),
       release_amount: released,
       rate_bps: feeRateBps(),
       fee_amount: feeFor(released),
@@ -75,9 +81,10 @@ export async function recordFeeAccrual(draw: {
       waiver_reason: testnet ? 'Pilot on the test network: no funds moved' : !active ? 'Fees not yet in force' : !agreed ? 'The lender has not accepted the fee terms' : firstDraw ? 'First draw free' : null,
       settlement_method: draw.settlement_method ?? 'test_xrp',
       network: testnet ? 'testnet' : 'mainnet',
-    }, { onConflict: 'draw_request_id', ignoreDuplicates: true })
-    // The database reports a refused write in the result; make it count as a failure.
-    if (feeErr) throw new Error(feeErr.message)
+    })
+    // Already written (this is a second try): fine. Any other refusal counts
+    // as a failure and is reported.
+    if (feeErr && feeErr.code !== '23505') throw new Error(feeErr.message)
   } catch (err) {
     console.warn('[fees] accrual not recorded (non-fatal):', err instanceof Error ? err.message : err)
     try {

@@ -59,6 +59,7 @@ interface Draw {
   decline_reason: string | null
   settlement_method: string | null
   settlement_state: string | null
+  settlement_amount?: number | null
   escrow_txn_hash: string | null
   escrow_finish_hash: string | null
   nft_token_id: string | null
@@ -233,6 +234,8 @@ export default function LenderApprovalsPage() {
 
   // The draw whose approval is open for signing (dollar-token loans sign in Xaman).
   const [signDrawId, setSignDrawId] = useState<string | null>(null)
+  // Signing for a payee on a draw that is already released: nothing to approve afterwards.
+  const [signLate, setSignLate] = useState(false)
 
   async function act(id: string, status: 'approved' | 'held' | 'declined' | 'submitted', reason?: string) {
     setActionLoading(id + status)
@@ -277,8 +280,11 @@ export default function LenderApprovalsPage() {
       {signDrawId && (
         <SignDrawPanel
           drawId={signDrawId}
-          onApprove={() => { const id = signDrawId; setSignDrawId(null); act(id, 'approved') }}
-          onClose={() => setSignDrawId(null)}
+          onApprove={() => {
+            const id = signDrawId; setSignDrawId(null)
+            if (signLate) { setSignLate(false); showToast('Signed. The payee is being paid now.'); fetchAll(true) } else act(id, 'approved')
+          }}
+          onClose={() => { setSignDrawId(null); setSignLate(false); fetchAll(true) }}
         />
       )}
       {toast && (
@@ -843,6 +849,24 @@ export default function LenderApprovalsPage() {
                           Not released: {checkNote[draw.id]}
                         </p>
                       )}
+                    </div>
+                  )}
+
+                  {/* Released, but a payee was left on hold */}
+                  {tab === 'funded' && tokenSettled && draw.settlement_amount != null &&
+                    Number(draw.settlement_amount) + 0.005 < Number(draw.net_amount ?? draw.amount) && (
+                    <div className="rounded-lg p-3 mt-1 mb-3" style={{ background: 'rgba(180,83,9,0.06)', border: '1px solid rgba(180,83,9,0.35)' }}>
+                      <p className="text-sm font-semibold mb-1">
+                        {formatCurrency(Number(draw.settlement_amount))} of {formatCurrency(Number(draw.net_amount ?? draw.amount))} was paid. A payee on this draw was on hold and has not been paid.
+                      </p>
+                      <p className="text-xs mb-2.5" style={{ color: 'var(--bc-muted)' }}>
+                        Once their wallet is ready you can sign for them here, and they are paid straight away.
+                      </p>
+                      <button onClick={() => { setSignLate(true); setSignDrawId(draw.id) }} disabled={!!actionLoading}
+                        className="px-4 py-2 rounded-lg text-sm font-bold"
+                        style={{ background: 'var(--bc-gold)', color: 'var(--bc-dark)', opacity: actionLoading ? 0.7 : 1 }}>
+                        Sign for payees on hold
+                      </button>
                     </div>
                   )}
 
