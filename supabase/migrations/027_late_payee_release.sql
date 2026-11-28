@@ -52,3 +52,8 @@ create unique index if not exists fee_accruals_draw_uniq
   on public.fee_accruals (draw_request_id) where payment_id is null;
 create unique index if not exists fee_accruals_payment_uniq
   on public.fee_accruals (payment_id) where payment_id is not null;
+
+-- Stripe invoicing (used only once Stripe is set up): the lender's customer
+-- record there, and the page where an invoice can be paid online.
+alter table public.lenders      add column if not exists stripe_customer_id text;
+alter table public.fee_invoices add column if not exists stripe_hosted_url  text;

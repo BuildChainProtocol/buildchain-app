@@ -15,6 +15,7 @@ interface Invoice {
   status: string
   issued_at: string | null
   due_at: string | null
+  stripe_hosted_url?: string | null
   paid_at: string | null
   payment_reference: string | null
   bill_to_name: string | null
@@ -304,6 +305,12 @@ export default function InvoiceView({ id, admin = false }: { id: string; admin?:
             <div className="text-sm break-words" style={{ color: 'var(--bc-muted)' }}>Payment reference: {inv.payment_reference}</div>
           )}
           {inv.status === 'void' && <div className="text-sm" style={{ color: 'var(--bc-muted)' }}>Nothing is due on this invoice.</div>}
+          {sent && inv.stripe_hosted_url && Number(inv.amount_due) > 0 && (
+            <a href={inv.stripe_hosted_url} target="_blank" rel="noopener noreferrer"
+              className="inline-block mt-3 px-4 py-2 rounded-lg text-sm font-bold" style={{ background: 'var(--bc-gold)', color: 'var(--bc-dark)' }}>
+              Pay online (opens Stripe)
+            </a>
+          )}
 
           {inv.status !== 'void' && inv.status !== 'paid' && (
             <>
