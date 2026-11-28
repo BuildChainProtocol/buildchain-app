@@ -327,7 +327,12 @@ async function finalize(admin: any, draw: any, method: string): Promise<boolean>
     settlement_method: method, settlement_state: 'locked',
     settlement_amount: signed.reduce((t, r) => t + Number(r.amount), 0),
   }).eq('id', draw.id).in('status', SIGNABLE_DRAW).or(NOT_RELEASED).select('id')
-  if (!lockedDraw?.length) return false
+  if (!lockedDraw?.length) {
+    // The draw closed while this payee was being signed for: they are paid on their own.
+    const { data: fresh } = await admin.from('draw_requests').select('status').eq('id', draw.id).single()
+    if (fresh?.status === 'funded') payLate(admin, draw.id)
+    return false
+  }
   // A draw that was already approved (a payee signed for afterwards) has
   // nobody left to press Approve: try the release now.
   if (draw.status === 'approved') {
@@ -344,10 +349,22 @@ export async function POST(_req: NextRequest, { params }: { params: { id: string
   if (loaded instanceof NextResponse) return loaded
   const { admin, draw } = loaded
 
-  const method = draw.projects?.settlement_method ?? 'test_xrp'
-  if (!isTokenMethod(method)) return NextResponse.json({ method: 'test_xrp', signatureNeeded: false })
-
   let rows = await payments(admin, draw.id)
+  // Once a draw has payments it is signed, confirmed and released under the
+  // method they were set up for, whatever the project is set to today.
+  const chosen = rows.length && isTokenMethod(draw.settlement_method) ? draw.settlement_method : (draw.projects?.settlement_method ?? 'test_xrp')
+  if (!isTokenMethod(chosen)) return NextResponse.json({ method: 'test_xrp', signatureNeeded: false })
+  const method: 'token_escrow' | 'two_signature' = chosen
+  const signedUnpaid = (list: any[]) => list.some(r => ['locked', 'failed', 'releasing'].includes(r.status))
+  /** Why nobody on a released draw can be signed for right now, in the payees' own reasons. */
+  const nothingToSign = (list: any[]) => {
+    const reasons = list.filter(r => r.status === 'held' || r.status === 'withdrawn')
+      .map(r => `${r.payee_name ?? 'A payee'}: ${r.status === 'withdrawn' ? 'you withdrew your approval' : (r.held_reason ?? 'on hold')}`)
+    return NextResponse.json({
+      error: `Nobody on this draw can be signed for right now. ${reasons.slice(0, 4).join(' · ')}`.trim(),
+      code: 'no_payable_payee', ...view(draw, list, method),
+    }, { status: 409 })
+  }
   const leftToSign = rows.some(r => r.status === 'pending' || r.status === 'awaiting_signature' || (r.status === 'held' && r.wallet))
   if (draw.settlement_state === 'locked' && !leftToSign) {
     return NextResponse.json({ method, signatureNeeded: false, state: 'locked', ...view(draw, rows, method) })
@@ -357,6 +374,10 @@ export async function POST(_req: NextRequest, { params }: { params: { id: string
   }
   const late = draw.status === 'funded'
   if (late && !leftToSign) {
+    // Someone signed for earlier and not yet paid is paid now. Otherwise say
+    // plainly that there is nothing to sign: never "signed" when nothing was.
+    if (!signedUnpaid(rows)) return nothingToSign(rows)
+    payLate(admin, draw.id)
     return NextResponse.json({ method, signatureNeeded: false, state: 'locked', ...view(draw, rows, method) })
   }
   if ((draw.status === 'approved' || late) && !rows.length) {
@@ -395,12 +416,27 @@ export async function POST(_req: NextRequest, { params }: { params: { id: string
         settlement_method: method, settlement_state: 'awaiting_lender_signature', settlement_amount: null,
       }).eq('id', draw.id).in('status', ['submitted', 'pending']).select('id')
       if (!marked?.length) return NextResponse.json({ error: 'This draw changed while you were opening it. Reload and try again.' }, { status: 409 })
-      await admin.from('draw_payments').delete().eq('draw_request_id', draw.id).in('status', ['pending', 'held'])
-      // Two calls at once build the same list; neither may fail or leave a
-      // gap, so a row the other call already wrote is kept, not an error.
-      const { error: insErr } = await admin.from('draw_payments').upsert(planned.map((p: any, i: number) => ({
-        draw_request_id: draw.id, project_id: draw.project_id, seq: i + 1, ...p,
-      })), { onConflict: 'draw_request_id,seq', ignoreDuplicates: true })
+      // Rebuilt in place, row by row. A payee keeps its row and its id: an
+      // escrow's release condition is bound to that id, so an escrow signed on
+      // a request that was lost track of can still be found and picked up.
+      // Two calls at once write the same list; a row the other call already
+      // wrote is kept, not an error, and neither leaves a gap.
+      let insErr: { message: string } | null = null
+      for (let i = 0; i < planned.length && !insErr; i++) {
+        const { data: kept, error: updErr } = await admin.from('draw_payments')
+          .update({ ...planned[i], updated_at: now() })
+          .eq('draw_request_id', draw.id).eq('seq', i + 1).in('status', ['pending', 'held']).select('id')
+        if (updErr) { insErr = updErr; break }
+        if (!kept?.length) {
+          const { error: addErr } = await admin.from('draw_payments').upsert(
+            { draw_request_id: draw.id, project_id: draw.project_id, seq: i + 1, ...planned[i] },
+            { onConflict: 'draw_request_id,seq', ignoreDuplicates: true })
+          if (addErr) insErr = addErr
+        }
+      }
+      if (!insErr) {
+        await admin.from('draw_payments').delete().eq('draw_request_id', draw.id).gt('seq', planned.length).in('status', ['pending', 'held'])
+      }
       if (insErr) return NextResponse.json({ error: insErr.message }, { status: 500 })
     } else {
       // A payee held because the wallet could not receive the token gets
@@ -441,8 +477,10 @@ export async function POST(_req: NextRequest, { params }: { params: { id: string
     }
     if (!current) {
       if (late) {
-        // Nothing left to sign on a released draw. Anything signed for is paid now.
-        if (rows.some(r => r.status === 'locked' || r.status === 'failed')) payLate(admin, draw.id)
+        // Nothing left to sign on a released draw. Anyone signed for (an
+        // escrow picked up just now, say) is paid now; if nobody is, say so.
+        if (!signedUnpaid(rows)) return nothingToSign(rows)
+        payLate(admin, draw.id)
         return NextResponse.json({ method, signatureNeeded: false, state: 'locked', ...view(draw, rows, method) })
       }
       if (await finalize(admin, draw, method)) {
@@ -465,6 +503,8 @@ export async function POST(_req: NextRequest, { params }: { params: { id: string
     // again until this signature is in.
     await admin.from('draw_requests').update({ settlement_method: method, settlement_state: 'awaiting_lender_signature' })
       .eq('id', draw.id).in('status', SIGNABLE_DRAW).or(NOT_RELEASED)
+    // On a released draw, anyone already signed for is paid while this one is signed.
+    if (late && signedUnpaid(rows)) payLate(admin, draw.id)
     return NextResponse.json({ method, signatureNeeded: true, state: 'waiting', current, ...view(draw, rows, method) })
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)

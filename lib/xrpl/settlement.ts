@@ -243,17 +243,21 @@ export async function verifyLenderEscrow(client: Client, o: {
 }
 
 /**
- * The validated EscrowFinish that released an escrow, if there is one. Used to
- * tell "already released" from "gone for another reason" when the escrow is
- * no longer on the ledger.
+ * The validated EscrowFinish that released an escrow, if there is one. Reads
+ * the owner's whole history, page by page. Returns null only when all of it
+ * was read and holds no such release; a failed or cut-short read throws, so
+ * "could not look" is never mistaken for "not released".
  */
 export async function findEscrowFinish(client: Client, owner: string, sequence: number): Promise<string | null> {
-  try {
+  let marker: unknown = undefined
+  for (let page = 0; page < 40; page++) {
     const res = await client.request({
-      command: 'account_tx', account: owner, ledger_index_min: -1, ledger_index_max: -1, limit: 400, forward: false,
-    })
-    const list = (res.result as unknown as { transactions?: Tx[] }).transactions ?? []
-    for (const item of list) {
+      command: 'account_tx', account: owner, ledger_index_min: -1, ledger_index_max: -1, limit: 200, forward: false,
+      ...(marker ? { marker } : {}),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any)
+    const result = res.result as unknown as { transactions?: Tx[]; marker?: unknown }
+    for (const item of result.transactions ?? []) {
       const txj = ((item.tx_json ?? item.tx ?? {}) as Tx)
       const meta = (item.meta ?? {}) as Tx
       if (txj.TransactionType === 'EscrowFinish' && txj.Owner === owner && Number(txj.OfferSequence) === sequence &&
@@ -261,18 +265,24 @@ export async function findEscrowFinish(client: Client, owner: string, sequence: 
         return String(item.hash ?? txj.hash ?? '') || null
       }
     }
-  } catch { /* fall through: unknown */ }
-  return null
+    marker = result.marker
+    if (!marker) return null
+  }
+  throw new Error('This wallet has too long a history to search in one go')
 }
 
 /**
  * BuildChain releases the lender's escrow by revealing the fulfillment. Any
  * account may submit this.
  *
- * Safe to call again: if an earlier attempt released the escrow but its
- * confirmation was lost (or another run got there first), the escrow is gone
- * from the ledger and the release that removed it is found and returned. Paid
- * once, reported once.
+ * Safe to call again. Two things make it so:
+ *  - The hash of each attempt is handed to `onSigned` BEFORE it is submitted,
+ *    and a later call given that hash as `priorHash` asks the ledger about it
+ *    first. A release whose confirmation was lost is found by its own hash.
+ *  - Failing that, if the escrow is gone, the owner's whole history is read
+ *    for the release that removed it.
+ * Paid once, reported once. Nothing here ever decides "not released" from a
+ * read that failed or was incomplete.
  */
 export async function finishTokenEscrow(client: Client, releaser: Wallet, o: {
   owner: string
@@ -280,33 +290,54 @@ export async function finishTokenEscrow(client: Client, releaser: Wallet, o: {
   condition: string
   fulfillment: string
   drawRequestId?: string
+  /** the hash of an earlier attempt, if one was recorded */
+  priorHash?: string | null
+  /** called with this attempt's hash before it is submitted */
+  onSigned?: (hash: string) => Promise<void>
 }): Promise<{ hash: string }> {
-  const alreadyReleased = async (): Promise<string | null> => {
+  if (o.priorHash) {
     try {
-      await client.request({ command: 'ledger_entry', escrow: { owner: o.owner, seq: o.sequence }, ledger_index: 'validated' })
-      return null                                   // still there: not released
-    } catch {
-      return findEscrowFinish(client, o.owner, o.sequence)
+      const found = await client.request({ command: 'tx', transaction: o.priorHash })
+      const r = found.result as unknown as { validated?: boolean; meta?: Tx }
+      if (r.validated && r.meta?.TransactionResult === 'tesSUCCESS') return { hash: o.priorHash }
+    } catch (err) {
+      if (ledgerErrorCode(err) !== 'txnNotFound') throw err
     }
   }
+  /** Is the escrow gone from the validated ledger? Throws if the ledger did not answer. */
+  const escrowGone = async (): Promise<boolean> => {
+    try {
+      await client.request({ command: 'ledger_entry', escrow: { owner: o.owner, seq: o.sequence }, ledger_index: 'validated' })
+      return false
+    } catch (err) {
+      if (ledgerErrorCode(err) !== 'entryNotFound') throw err
+      return true
+    }
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const prepared = await client.autofill({
+    TransactionType: 'EscrowFinish',
+    Account: releaser.address,
+    Owner: o.owner,
+    OfferSequence: o.sequence,
+    Condition: o.condition.toUpperCase(),
+    Fulfillment: o.fulfillment.toUpperCase(),
+    Memos: memo({ platform: 'BuildChain', event: 'escrow_finish', drid: o.drawRequestId ?? null }),
+  } as any)
+  const signed = releaser.sign(prepared)
+  if (o.onSigned) await o.onSigned(signed.hash)
   try {
-    const done = await signSubmit(client, releaser, {
-      TransactionType: 'EscrowFinish',
-      Account: releaser.address,
-      Owner: o.owner,
-      OfferSequence: o.sequence,
-      Condition: o.condition.toUpperCase(),
-      Fulfillment: o.fulfillment.toUpperCase(),
-      Memos: memo({ platform: 'BuildChain', event: 'escrow_finish', drid: o.drawRequestId ?? null }),
-    })
-    return { hash: done.hash }
+    return { hash: (await submitAndConfirm(client, signed.tx_blob)).hash }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
-    if (/tecNO_TARGET|not validated in time|entryNotFound/i.test(message)) {
-      // Give a just-submitted release a moment to be validated, then look.
-      for (let i = 0; i < 6; i++) {
-        const hash = await alreadyReleased()
-        if (hash) return { hash }
+    if (/tecNO_TARGET|not validated in time|tefPAST_SEQ|tefALREADY/i.test(message)) {
+      // Give a just-submitted release a few ledgers to be validated, then
+      // read the history for whichever release removed the escrow.
+      for (let i = 0; i < 5; i++) {
+        if (await escrowGone()) {
+          const hash = await findEscrowFinish(client, o.owner, o.sequence)
+          if (hash) return { hash }
+        }
         await new Promise(res => setTimeout(res, 2000))
       }
     }
@@ -555,7 +586,7 @@ export async function countersignAndSubmit(client: Client, buildchain: Wallet, l
       // or the payee could be paid twice. Any failed read here throws, and
       // the caller leaves the payment as it is.
       let stillThere = false
-      for (let i = 0; i < 7; i++) {
+      for (let i = 0; i < 5; i++) {
         const used = await findTicketUse(client, account, ticket)
         if (used) {
           if (used.hash === hash && used.result === 'tesSUCCESS') return { hash }

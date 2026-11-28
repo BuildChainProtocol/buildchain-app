@@ -49,6 +49,8 @@ export type BuildingBlockEvent =
 
 /** Per-sub payment row included in escrow_released and payment_confirmed webhooks */
 export interface BBPaymentRow {
+  /** BuildChain's own id for this payee's payment on a dollar-token draw */
+  bc_payment_id?: string | null
   /** BB's pay-app id — the primary match key. Use sub_code as fallback. */
   bb_pay_app_id:  number | null
   sub_code:       string | null
@@ -271,7 +273,7 @@ export async function sendLatePaymentConfirmed(opts: {
   const p = opts.payment
   const sent = await sendBuildingBlockWebhook({
     event:           'payment_confirmed',
-    event_id:        stableId('payment_confirmed', opts.bcDrawId, p.bb_pay_app_id ?? p.sub_code ?? p.tx_hash),
+    event_id:        stableId('payment_confirmed', opts.bcDrawId, p.bb_pay_app_id ?? p.sub_code ?? p.bc_payment_id ?? p.tx_hash),
     bc_draw_id:      opts.bcDrawId,
     bb_pay_app_id:   p.bb_pay_app_id,
     sub_code:        p.sub_code,
@@ -336,7 +338,7 @@ export async function sendEscrowReleasedWebhooks(opts: {
     payments.filter(p => p.status === 'paid').map((p, i) =>
       sendBuildingBlockWebhook({
         event:         'payment_confirmed',
-        event_id:      stableId('payment_confirmed', opts.bcDrawId, p.bb_pay_app_id ?? p.sub_code ?? `row-${i}`),
+        event_id:      stableId('payment_confirmed', opts.bcDrawId, p.bb_pay_app_id ?? p.sub_code ?? p.bc_payment_id ?? `row-${i}`),
         bc_draw_id:    opts.bcDrawId,
         bb_pay_app_id: p.bb_pay_app_id,
         sub_code:      p.sub_code,

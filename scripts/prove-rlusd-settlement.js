@@ -279,6 +279,8 @@ async function main() {
     const f2 = await S.finishTokenEscrow(client, bc, { owner: lender.address, sequence: e.sequence, condition: c.condition, fulfillment: c.fulfillment })
     ok('releasing an escrow a second time reports the first release and pays nothing more', f1.hash === f2.hash && await payeeBal() === before + 444.44)
     ok('once released, it is no longer found as locked', (await S.findEscrowByCondition(client, lender.address, c.condition)) === null)
+    const f3 = await S.finishTokenEscrow(client, bc, { owner: lender.address, sequence: e.sequence, condition: c.condition, fulfillment: c.fulfillment, priorHash: f1.hash })
+    ok('a release whose hash was written down first is found by that hash, without submitting again', f3.hash === f1.hash && await payeeBal() === before + 444.44)
   }
 
   // 6. A signed transaction that never reached the ledger is recognised as
@@ -303,6 +305,9 @@ async function main() {
     const none = { request: async () => { const e = new Error('Requested ledger entry not found.'); e.data = { error: 'entryNotFound' }; throw e } }
     ok('the ledger saying "no such escrow" is reported as exactly that',
       (await S.verifyLenderEscrow(none, { owner: lender.address, sequence: 1, payee: payee.address, token, usd: 1, condition: c1.condition })).length === 1)
+    threw = false
+    try { await S.findEscrowFinish(down, lender.address, 1) } catch { threw = true }
+    ok('a dropped connection while reading an escrow\'s history is an error, not "never released"', threw)
     threw = false
     try { await S.findTicketUse(down, loan.address, 5) } catch { threw = true }
     ok('a dropped connection while reading a slot\'s history is an error, not "unused"', threw)

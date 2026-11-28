@@ -77,6 +77,12 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
     .eq('project_id', project.id).in('settlement_state', ['awaiting_lender_signature', 'locked'])
     // (a draw in either state has payments the lender is signing or has signed)
   if (count) return NextResponse.json({ error: 'This project has a draw waiting on a signature or a release. Finish it before changing the method.' }, { status: 409 })
+  // A payee still to be signed for or paid (including one on hold on a draw
+  // already released) was set up under the current method.
+  const { count: owed } = await supabase.from('draw_payments').select('id', { count: 'exact', head: true })
+    .eq('project_id', project.id)
+    .or('status.in.(pending,awaiting_signature,locked,releasing,failed),and(status.eq.held,wallet.not.is.null)')
+  if (owed) return NextResponse.json({ error: 'A payee on this project is still to be signed for or paid. Finish or withdraw that first, then change the method.' }, { status: 409 })
 
   let loanAccount: string | null = project.loan_account ?? null
   try {

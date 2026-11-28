@@ -109,13 +109,15 @@ export async function GET(req: NextRequest) {
 
     // b. Released draws with no fee line: write it.
     const { data: funded } = await db.from('draw_requests')
-      .select('id, request_number, project_id, amount, net_amount, settlement_amount, settlement_method, funded_at, fee_accruals ( id )')
+      .select('id, request_number, project_id, amount, net_amount, settlement_amount, settlement_method, funded_at, fee_accruals ( id, payment_id )')
       .eq('status', 'funded').order('funded_at', { ascending: false }).limit(200)
     const { recordFeeAccrual } = await import('@/lib/fees')
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     for (const d of (funded ?? []) as any[]) {
-      const has = Array.isArray(d.fee_accruals) ? d.fee_accruals.length > 0 : !!d.fee_accruals
-      if (has) continue
+      // The draw's own line (a line for a payee paid later does not count).
+      const lines = Array.isArray(d.fee_accruals) ? d.fee_accruals : d.fee_accruals ? [d.fee_accruals] : []
+      if (lines.some((l: { payment_id: string | null }) => l.payment_id == null)) continue
+      if (!timeLeft()) { problems.push('Some released draws have no fee line yet and there was no time to write it; they are first tomorrow'); break }
       await recordFeeAccrual(d)
       const { count } = await db.from('fee_accruals').select('id', { count: 'exact', head: true }).eq('draw_request_id', d.id)
       if (count) fixed.push(`Draw ${d.request_number}: its missing fee line was written`)
@@ -130,6 +132,7 @@ export async function GET(req: NextRequest) {
       const { announceRelease } = await import('@/lib/xrpl/orchestrator')
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       for (const d of (quiet ?? []) as any[]) {
+        if (!timeLeft()) { problems.push('Some release notices are still to be sent and there was no time; they are first tomorrow'); break }
         try {
           if (await announceRelease(db, d.id, 'orchestrator')) fixed.push(`Draw ${d.request_number}: its release notices, cut short at the time, were sent`)
         } catch (err) {
@@ -144,11 +147,16 @@ export async function GET(req: NextRequest) {
         .select('draw_request_id, draw_requests!inner ( request_number, status )')
         .in('status', ['locked', 'failed', 'releasing']).eq('draw_requests.status', 'funded').lt('updated_at', old(10)).limit(20)
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const ids = Array.from(new Set(((late ?? []) as any[]).map(p => p.draw_request_id as string)))
-      const { releaseLatePayments } = await import('@/lib/xrpl/late-payment')
+      // ...and a late payee who was paid but whose fee line or notice is still owed.
+      const { data: owed } = await db.from('draw_payments').select('draw_request_id')
+        .eq('status', 'released').eq('late', true).is('late_announced_at', null).limit(20)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const ids = Array.from(new Set([...((late ?? []) as any[]), ...((owed ?? []) as any[])].map(p => p.draw_request_id as string)))
+      const { releaseLatePayments, reconcileLate } = await import('@/lib/xrpl/late-payment')
       for (const id of ids) {
         if (!timeLeft()) { problems.push('Some payees signed for after their draw was released are still waiting to be paid; they are first in line tomorrow'); break }
         try {
+          await reconcileLate(db, id)
           const r = await releaseLatePayments(db, id)
           if (r.paid) fixed.push(`${r.paid} payee(s) who had been on hold were paid`)
         } catch (err) {
@@ -166,7 +174,7 @@ export async function GET(req: NextRequest) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     for (const p of (stale ?? []) as any[]) {
       const d = Array.isArray(p.draw_requests) ? p.draw_requests[0] : p.draw_requests
-      if (d && ['submitted', 'pending', 'approved'].includes(d.status)) waitingDraws.add(d.request_number)
+      if (d && ['submitted', 'pending', 'approved', 'funded'].includes(d.status)) waitingDraws.add(d.request_number)
     }
     waitingDraws.forEach(n => problems.push(`Draw ${n} has been waiting on the lender's signature for over three hours`))
 

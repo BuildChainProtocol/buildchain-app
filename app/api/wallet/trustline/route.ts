@@ -69,6 +69,8 @@ export async function POST(req: NextRequest) {
       identifier: 'payee-wallet-setup',
       instruction: `Allow this wallet to receive ${token.currency} for construction draw payments. This moves nothing; it only lets the wallet be paid.`,
     })
+    // Remembered, so the status check below answers only for requests this page made.
+    await serviceClient().from('public_request_log').insert({ kind: 'wallet_setup_request', source: request.uuid })
     return NextResponse.json({ requestId: request.uuid, qrPng: request.qrPng, url: request.url, currency: token.currency })
   } catch (err) {
     return NextResponse.json({ error: err instanceof Error ? err.message.slice(0, 200) : 'Could not start wallet set-up' }, { status: 502 })
@@ -89,6 +91,9 @@ export async function GET(req: NextRequest) {
     }
     if (requestId) {
       if (!isXamanConfigured()) return unavailable()
+      const { count: mine } = await serviceClient().from('public_request_log').select('id', { count: 'exact', head: true })
+        .eq('kind', 'wallet_setup_request').eq('source', requestId)
+      if (!mine) return NextResponse.json({ state: 'expired' })
       const result = await getSignResult(requestId)
       if (!result.resolved) return NextResponse.json({ state: result.expired ? 'expired' : 'waiting' })
       if (!result.signed || !result.account) return NextResponse.json({ state: 'rejected' })

@@ -43,8 +43,9 @@ import { drawFundedEmail } from '@/lib/email/templates'
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 // A serverless run is stopped at 60 seconds. One payment can take up to
-// about 35 seconds in the worst case (24 waiting on the ledger, then reading
-// its history), so a run starts no new payment after 22 seconds and hands
+// about 40 seconds in the worst case (24 waiting on the ledger, then up to 13
+// waiting on and reading its history), so a run starts no new payment after
+// 16 seconds and hands
 // the rest to a fresh run.
 const PAY_BUDGET_MS = 16 * 1000
 const MAX_HOPS = 12
@@ -58,6 +59,7 @@ async function ledgerPayments(supabase: any, drawId: string, method: string | nu
   if (!isTokenMethod(method)) return null
   const { data } = await supabase.from('draw_payments').select('*').eq('draw_request_id', drawId).order('seq')
   return ((data ?? []) as any[]).map(p => ({
+    bc_payment_id: p.id as string,
     bb_pay_app_id: p.bb_pay_app_id ?? null,
     sub_code: p.sub_code ?? null,
     sub_name: p.payee_name ?? null,
@@ -207,7 +209,7 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number } = {
         .from('draw_payments').select('*, payment_signatures ( txjson, signed_blob )')
         .eq('draw_request_id', drawId).order('seq')).data ?? []) as any[]
       const unsigned = (rows: any[]) => rows.filter(p => p.status === 'pending' || p.status === 'awaiting_signature')
-      const list = await payments()
+      let list = await payments()
       // A payee the lender still has to sign for holds the draw: it is paid
       // out together, once every payee is either signed for or on hold.
       if (unsigned(list).length) throw new WaitingOnLender(`Waiting for the lender to sign for ${unsigned(list).length} payee(s)`)
@@ -219,7 +221,16 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number } = {
       let inProgress = false
       let outOfTime = false
       const stamp = () => new Date().toISOString()
-      // One ledger connection for the whole draw.
+      // Paid in passes: a payee signed for while a pass is running (the lender
+      // signing for someone who was on hold) is picked up by the next pass,
+      // so the draw is never closed with a signed payee left unpaid.
+      for (let pass = 0; pass < 5; pass++) {
+      if (pass > 0) {
+        list = await payments()
+        if (unsigned(list).length) throw new WaitingOnLender(`Waiting for the lender to sign for ${unsigned(list).length} payee(s)`)
+        if (!list.some(p => p.status === 'locked' || p.status === 'failed')) break
+      }
+      // One ledger connection for the pass.
       let client: Client | null = null
       try {
         for (const p of list) {
@@ -243,7 +254,9 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number } = {
             if (!client) client = await getConnectedClient()
             const done = await releasePayment(
               { ...p, lender_sign_tx: sig?.txjson ?? null, lender_signed_blob: sig?.signed_blob ?? null },
-              method as 'token_escrow' | 'two_signature', lenderWallet, client)
+              method as 'token_escrow' | 'two_signature', lenderWallet, client,
+              // Written down before it is submitted, so a lost confirmation can be traced by its hash.
+              async (hash) => { await supabase.from('draw_payments').update({ release_txn_hash: hash }).eq('id', p.id).eq('status', 'releasing') })
             const { error: markErr } = await supabase.from('draw_payments').update({
               status: 'released', release_txn_hash: done.txnHash, released_at: stamp(), updated_at: stamp(),
             }).eq('id', p.id).eq('status', 'releasing')
@@ -284,6 +297,8 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number } = {
       } finally {
         try { await client?.disconnect() } catch { /* already gone */ }
       }
+      if (needSign.length || failures.length || outOfTime) break
+      }
 
       if (needSign.length) {
         await supabase.from('draw_requests').update({ settlement_state: 'awaiting_lender_signature' })
@@ -300,7 +315,12 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number } = {
         throw new Error(`The lender has to sign again for ${needSign.join(', ')}; that release could not be used and was not paid.` +
           (failures.length ? ` Also failed: ${failures.join('; ')}` : ''))
       }
-      if (failures.length) throw new Error(`${failures.length} payment(s) could not be released. ${failures.join('; ')}`)
+      if (failures.length) {
+        // Often the ledger was only slow. One more try in a fresh run, quietly;
+        // if that fails too it is reported.
+        if (hop < 2 && await continueInNewRun(drawId, hop)) throw new ReleaseInProgress('A payment did not confirm in time and is being tried again')
+        throw new Error(`${failures.length} payment(s) could not be released. ${failures.join('; ')}`)
+      }
       if (outOfTime) {
         if (await continueInNewRun(drawId, hop)) throw new ReleaseInProgress('The remaining payees are being paid in a follow-on run')
         throw new Error('This draw has more payees than one run can pay and the rest could not be handed on. Use "Check again" to pay the remaining payees.')
@@ -308,9 +328,11 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number } = {
 
       // Read the record back: it decides what happens next, not this run's memory.
       const now = await payments()
-      // Another run paid some payees and may still be at it.
-      if (inProgress && now.some(p => ['locked', 'releasing', 'failed'].includes(p.status))) {
-        throw new ReleaseInProgress('Another run is releasing this draw')
+      // Anything still signed for and unpaid (another run is at it, or it was
+      // signed for a moment ago): the draw is not closed yet.
+      if (now.some(p => ['locked', 'releasing', 'failed'].includes(p.status))) {
+        if (!inProgress) await continueInNewRun(drawId, hop)
+        throw new ReleaseInProgress('Payees on this draw are still being paid')
       }
       // The lender may have started signing for a held payee while this ran.
       if (unsigned(now).length) throw new WaitingOnLender(`Waiting for the lender to sign for ${unsigned(now).length} payee(s)`)
@@ -379,9 +401,25 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number } = {
         ...(tokenSettled ? { settlement_state: 'released', settlement_amount: paidAmount } : {}),
       },
     })
-    if (fundErr) throw new Error(`The release went through on the ledger but the draw could not be recorded as funded: ${fundErr.message}`)
+    if (fundErr) {
+      // The database refuses to close a draw while any payee is signed for and
+      // unpaid (it checks at the moment of closing, which this run cannot).
+      if (/payments_in_flight/.test(fundErr.message)) {
+        await continueInNewRun(drawId, hop)
+        throw new ReleaseInProgress('Payees on this draw are still being paid')
+      }
+      throw new Error(`The release went through on the ledger but the draw could not be recorded as funded: ${fundErr.message}`)
+    }
     result.escrowFinished = true
-    if (won !== true) return result
+    if (won !== true) {
+      // Another run closed the draw first. If this run paid a payee after
+      // that, the payment is counted and announced as a late one.
+      if (tokenSettled) {
+        try { const { reconcileLate } = await import('./late-payment'); await reconcileLate(supabase, drawId) }
+        catch (err) { console.warn('[Orchestrator] late reconcile failed (the daily check repeats it):', err instanceof Error ? err.message : err) }
+      }
+      return result
+    }
 
     await announceRelease(supabase, drawId, 'orchestrator')
     console.log(`[Orchestrator] ✓ Draw ${drawId} funded`)
@@ -411,6 +449,10 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number } = {
         details: { draw: drawId, error: message.slice(0, 300) },
       })
     }
+
+    // A payment that went through but could not be written down is not a
+    // failed release: the owner is alerted above and the next check records it.
+    if (/could not be recorded/.test(message)) return result
 
     // Fire escrow_failed webhook — BB must know the auto-release failed
     try {
@@ -453,7 +495,15 @@ export async function announceRelease(supabase: any, drawId: string, trigger: 'm
   if (!draw || draw.status !== 'funded' || draw.release_announced_at) return false
 
   const tokenSettled = isTokenMethod(draw.settlement_method)
-  const paidAmount = tokenSettled ? Number(draw.settlement_amount ?? 0) : Number(draw.amount)
+  // What THIS release paid. A payee paid later, on their own, has their own
+  // fee line and notice and is not counted here a second time.
+  let paidAmount = tokenSettled ? Number(draw.settlement_amount ?? 0) : Number(draw.amount)
+  if (tokenSettled) {
+    const { data: pays, error: paysErr } = await supabase.from('draw_payments').select('amount, late').eq('draw_request_id', drawId).eq('status', 'released')
+    if (!paysErr && pays?.length) {
+      paidAmount = Math.round((pays as any[]).filter(p => !p.late).reduce((t, p) => t + Number(p.amount), 0) * 100) / 100
+    }
+  }
   const fundedAt: string = draw.funded_at ?? new Date().toISOString()
   const project = draw.projects as any
   const borrowerRow = project?.borrowers as any
@@ -472,7 +522,7 @@ export async function announceRelease(supabase: any, drawId: string, trigger: 'm
   // payee. Each notice carries the same id every time it is sent, so sending
   // again after a failure cannot be counted twice on their side.
   let delivered = false
-  await step('Building Block notices', async () => {
+  const tellBuildingBlock = () => step('Building Block notices', async () => {
     const { data: lineItems } = await supabase
       .from('draw_line_items').select('bb_pay_app_id, sub_code, current_payment_due').eq('draw_request_id', drawId)
     const { sendEscrowReleasedWebhooks } = await import('@/lib/webhooks/building-block')
@@ -483,7 +533,7 @@ export async function announceRelease(supabase: any, drawId: string, trigger: 'm
       payees:           draw.payees ?? null,
       lineItems:        lineItems ?? [],
       payments:         await ledgerPayments(supabase, drawId, draw.settlement_method),
-      releasedAmount:   tokenSettled ? paidAmount : null,
+      releasedAmount:   null,        // the sender totals the rows that are paid
       fundedAt,
       trigger,
     })
@@ -543,6 +593,10 @@ export async function announceRelease(supabase: any, drawId: string, trigger: 'm
       details: { ...(draw.verification_receipt ?? {}), released_amount: paidAmount, xrpl_finish_hash: draw.escrow_finish_hash ?? null },
     })
   })
+
+  // Last, so that Building Block being slow or down never holds up telling
+  // the people involved.
+  await tellBuildingBlock()
 
   // Not marked done until Building Block has the notices: the daily check
   // sends them again (the sender has already alerted the owner).

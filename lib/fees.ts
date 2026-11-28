@@ -65,6 +65,10 @@ export async function recordFeeAccrual(draw: {
     if (!testnet && active && agreed && project?.lender_id) {
       const { count } = await supabase.from('fee_accruals').select('id', { count: 'exact', head: true })
         .eq('lender_id', project.lender_id).eq('network', 'mainnet').neq('draw_request_id', draw.id)
+        // Only a draw that was charged, or was itself the free first draw,
+        // uses up the offer. A draw waived because fees were not yet in
+        // force (or the terms not yet accepted) does not.
+        .or('waived.eq.false,waiver_reason.eq.First draw free')
       firstDraw = (count ?? 0) === 0
     }
     const waived = testnet || !active || !agreed || firstDraw

@@ -78,11 +78,19 @@ export async function ensureInspectionCredential(admin: any, drawId: string): Pr
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function checkConditions(admin: any, drawId: string, opts: { hop?: number } = {}): Promise<ConditionsResult> {
   const { data: draw } = await admin
-    .from('draw_requests').select('status, lien_waiver_nft_id').eq('id', drawId).single()
+    .from('draw_requests').select('status, lien_waiver_nft_id, settlement_method').eq('id', drawId).single()
   if (!draw) return { ok: false, inspection: { passed: false, recorded: false }, lienWaiver: { confirmed: false, recorded: false }, released: false, reason: 'Draw not found' }
 
   const lienWaiver = { confirmed: !!draw.lien_waiver_nft_id, recorded: !!draw.lien_waiver_nft_id }
   if (draw.status === 'funded') {
+    // A payee signed for after the draw was released is paid (and announced) now.
+    if (draw.settlement_method === 'token_escrow' || draw.settlement_method === 'two_signature') {
+      try {
+        const late = await import('./late-payment')
+        await late.reconcileLate(admin, drawId).catch(() => undefined)
+        await late.releaseLatePayments(admin, drawId)
+      } catch (err) { console.warn('[conditions] late payment check failed:', err instanceof Error ? err.message : err) }
+    }
     return { ok: true, inspection: { passed: true, recorded: true }, lienWaiver, released: true }
   }
   if (draw.status !== 'approved') {

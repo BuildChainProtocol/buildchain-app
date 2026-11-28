@@ -319,6 +319,8 @@ export interface ReleasablePayment {
   amount: number | string
   escrow_owner?: string | null
   escrow_sequence?: number | null
+  /** token_escrow: the hash of an earlier release attempt, recorded before it was submitted */
+  release_txn_hash?: string | null
   /** two_signature, from payment_signatures */
   lender_sign_tx?: Tx | null
   lender_signed_blob?: string | null
@@ -335,6 +337,8 @@ export async function releasePayment(
   lenderWallet: string | null,
   /** a ledger connection the caller already holds (it stays open); otherwise one is opened for this payment */
   shared?: Client,
+  /** token_escrow: called with the release attempt's hash before it is submitted, so a lost confirmation can be traced */
+  remember?: (hash: string) => Promise<void>,
 ): Promise<{ txnHash: string }> {
   assertNetworkAllowed()
   const onLedger = <T>(fn: (client: Client) => Promise<T>): Promise<T> => (shared ? fn(shared) : withClient(fn))
@@ -346,10 +350,14 @@ export async function releasePayment(
       const done = await onLedger(client => finishTokenEscrow(client, platformWallet(), {
         owner: payment.escrow_owner as string, sequence: payment.escrow_sequence as number,
         condition, fulfillment, drawRequestId: payment.draw_request_id,
+        priorHash: payment.release_txn_hash ?? null, onSigned: remember,
       }))
       return { txnHash: done.hash }
     } catch (err) {
       // A "tec" code is the ledger's final answer from a validated ledger.
+      // By the time one reaches here the escrow's whole history has been read
+      // for an earlier release and none was found (a failed read throws a
+      // different error and the payment is simply tried again later).
       const code = /^(tec[A-Z_]+)/.exec(err instanceof Error ? err.message : String(err))?.[1]
       if (code) {
         throw new PaymentCannotRelease(code === 'tecNO_TARGET'

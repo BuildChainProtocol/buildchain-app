@@ -402,7 +402,7 @@ async function finish(supabase: any, requestId: string, quick = false) {
         if (notYetSent) {
           // Payments may have been approved since this refund was opened:
           // money committed to them cannot leave the loan account.
-          const committed = (await loanCommitments(admin, r.project_id)).committedUsd
+          const committed = (await loanCommitments(admin, r.project_id, undefined, r.id)).committedUsd   // everything but this refund itself
           const balance = Number(await tokenBalance(client, r.projects?.loan_account, settlementToken()) ?? 0)
           if (Number(r.amount) > balance - committed) {
             return close('failed', { error: `Not sent: ${dollars(committed)} is now committed to approved payments, which leaves ${dollars(Math.max(0, balance - committed))} free.` })
