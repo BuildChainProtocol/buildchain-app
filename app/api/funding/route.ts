@@ -341,6 +341,16 @@ async function settleDrawAfterTakeBack(admin: any, drawId: string, how: 'withdra
         const { sendBuildingBlockWebhook } = await import('@/lib/webhooks/building-block')
         await sendBuildingBlockWebhook({ event: 'draw_declined', bc_draw_id: drawId, reason, decided_at: new Date().toISOString() })
       } catch { /* the sender alerts the owner itself when a notice is not accepted */ }
+      try {
+        const { data: d } = await admin.from('draw_requests').select('request_number, projects ( borrowers ( profile_id ) )').eq('id', drawId).single()
+        const builder = d?.projects?.borrowers?.profile_id
+        if (builder) {
+          await admin.from('notifications').insert({
+            user_id: builder, type: 'draw_declined', title: 'Draw Request Not Approved',
+            body: `Draw ${d.request_number} was not approved. Reason: ${reason}`, link: '/borrower',
+          })
+        }
+      } catch { /* the draw's status is what matters */ }
     }
   }
 }

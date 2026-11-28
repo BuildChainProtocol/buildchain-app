@@ -7,7 +7,9 @@
  * in the Xaman developer console.
  */
 
-const API = 'https://xumm.app/api/v1/platform'
+// The end-to-end test rig stands in for the wallet service on a developer's
+// machine. On the hosted site (VERCEL is set there) this is always Xaman.
+const API = (!process.env.VERCEL && process.env.XAMAN_API_BASE) || 'https://xumm.app/api/v1/platform'
 
 export function isXamanConfigured(): boolean {
   return !!(process.env.XAMAN_API_KEY && process.env.XAMAN_API_SECRET)
