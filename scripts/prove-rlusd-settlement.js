@@ -25,7 +25,7 @@ try {
   ], { stdio: 'pipe' })
 } catch (e) { /* type complaints do not stop the emit */ }
 const S = require(path.join(out, 'settlement.js'))
-const { Client } = require('xrpl')
+const { Client, multisign } = require('xrpl')
 
 const TESTNET = 'wss://s.altnet.rippletest.net:51233'
 let passed = 0
@@ -204,6 +204,119 @@ async function main() {
   await expectRefused('BuildChain cannot add slots (or anything else) on its own', () => S.submitMultisigned(client, [S.signAsSigner(bc, addSlots)]))
   await S.countersignAndSubmit(client, bc, addSig)
   ok('five release slots were added to the loan account', (await S.loanTickets(client, loan.address)).length === slotsBefore + 5)
+
+  // ── When things go wrong ─────────────────────────────────────────────────
+  // Each case below is forced, not assumed: a lost confirmation, two runs at
+  // once, a payee who cannot be paid, a request lost track of.
+  console.log('\nWhen things go wrong')
+  const free = () => S.loanTickets(client, loan.address)
+  const loanBal = async () => Number(await S.tokenBalance(client, loan.address, token))
+  const payeeBal = async () => Number(await S.tokenBalance(client, payee.address, token))
+
+  // 1. The payment went through but the app never heard back (the run was
+  //    cut off). It is submitted here without waiting; the app's release step
+  //    is then run as a later retry would run it.
+  {
+    const t = (await free())[0]
+    const tx = S.buildReleasePayment({ loanAccount: loan.address, payee: payee.address, token, usd: 1111.11, ticketSequence: t, drawRequestId: 'proof-lost' })
+    const sig = S.signAsSigner(lender, tx)
+    const before = await payeeBal()
+    await client.request({ command: 'submit', tx_blob: multisign([sig, S.signAsSigner(bc, tx)]) })   // sent; confirmation "lost"
+    const retry = await S.countersignAndSubmit(client, bc, sig)
+    ok('after a lost confirmation, the retry finds the payment already made and pays nothing more',
+      !!retry.hash && await payeeBal() === before + 1111.11)
+  }
+
+  // 2. Two runs release the same payment at the same moment.
+  {
+    const t = (await free())[0]
+    const tx = S.buildReleasePayment({ loanAccount: loan.address, payee: payee.address, token, usd: 2222.22, ticketSequence: t, drawRequestId: 'proof-twice' })
+    const sig = S.signAsSigner(lender, tx)
+    const before = await payeeBal()
+    const second = new Client(TESTNET); await second.connect()
+    const [a, b] = await Promise.all([S.countersignAndSubmit(client, bc, sig), S.countersignAndSubmit(second, bc, sig)])
+    await second.disconnect()
+    ok('two runs releasing the same payment at once both report one payment, made once',
+      a.hash === b.hash && await payeeBal() === before + 2222.22)
+  }
+
+  // 3. A payee whose wallet cannot receive the token (sub2 never set it up).
+  {
+    const t = (await free())[0]
+    const tx = S.buildReleasePayment({ loanAccount: loan.address, payee: sub2.address, token, usd: 3333.33, ticketSequence: t, drawRequestId: 'proof-refused' })
+    const sig = S.signAsSigner(lender, tx)
+    const before = await loanBal()
+    let first = null, again = null
+    try { await S.countersignAndSubmit(client, bc, sig) } catch (e) { first = e }
+    ok('a payment the ledger refuses is reported as a used-up slot, not as a failure to retry', first instanceof S.SlotUsedUp, first && first.message)
+    try { await S.countersignAndSubmit(client, bc, sig) } catch (e) { again = e }
+    ok('trying it again gives the same definite answer, from the ledger\'s history', again instanceof S.SlotUsedUp)
+    ok('nothing left the loan account', await loanBal() === before)
+    ok('its slot is gone, so the old signature can never pay', !(await free()).includes(t))
+  }
+
+  // 4. Adding slots, run a second time after it had already succeeded.
+  {
+    const count = (await free()).length
+    const tx = await S.buildAddSlots(client, { loanAccount: loan.address, count: 2 })
+    const sig = S.signAsSigner(lender, tx)
+    const one = await S.countersignAndSubmit(client, bc, sig)
+    const two = await S.countersignAndSubmit(client, bc, sig)
+    ok('adding slots twice with one signature adds them once', one.hash === two.hash && (await free()).length === count + 2)
+  }
+
+  // 5. An escrow whose sign request was lost track of is found by its
+  //    condition, and an escrow released twice is released once.
+  {
+    const c = condition()
+    const e = await send(client, lender, S.buildLenderEscrowCreate({ lender: lender.address, payee: payee.address, token, usd: 444.44,
+      condition: c.condition, cancelAfter, drawRequestId: 'proof-found' }))
+    const found = await S.findEscrowByCondition(client, lender.address, c.condition)
+    ok('an escrow already on the ledger for a payee is found by its release condition', !!found && found.sequence === e.sequence && found.hash === e.hash)
+    ok('a condition nobody has locked money under finds nothing', (await S.findEscrowByCondition(client, lender.address, condition().condition)) === null)
+    const before = await payeeBal()
+    const f1 = await S.finishTokenEscrow(client, bc, { owner: lender.address, sequence: e.sequence, condition: c.condition, fulfillment: c.fulfillment })
+    const f2 = await S.finishTokenEscrow(client, bc, { owner: lender.address, sequence: e.sequence, condition: c.condition, fulfillment: c.fulfillment })
+    ok('releasing an escrow a second time reports the first release and pays nothing more', f1.hash === f2.hash && await payeeBal() === before + 444.44)
+    ok('once released, it is no longer found as locked', (await S.findEscrowByCondition(client, lender.address, c.condition)) === null)
+  }
+
+  // 6. A signed transaction that never reached the ledger is recognised as
+  //    dead only once the ledger has moved past its last valid ledger.
+  {
+    const prepared = await client.autofill({ TransactionType: 'AccountSet', Account: payee.address })
+    prepared.LastLedgerSequence = (await client.getLedgerIndex()) + 2
+    const signed = payee.sign(prepared)                               // signed, never submitted
+    ok('a just-signed transaction is not called dead', !(await S.isDeadTransaction(client, signed.tx_blob, signed.hash)))
+    console.log('      waiting for the ledger to move past it (about 25 s)…')
+    await new Promise(r => setTimeout(r, 25000))
+    ok('once it can no longer enter the ledger, it is called dead', await S.isDeadTransaction(client, signed.tx_blob, signed.hash))
+    ok('a transaction that did reach the ledger is never called dead', !(await S.isDeadTransaction(client, signed.tx_blob, rel.hash)))
+  }
+
+  // 7. The ledger not answering is never read as an answer.
+  {
+    const down = { request: async () => { throw new Error('websocket was closed') } }
+    let threw = false
+    try { await S.verifyLenderEscrow(down, { owner: lender.address, sequence: 1, payee: payee.address, token, usd: 1, condition: c1.condition }) } catch { threw = true }
+    ok('a dropped connection while checking an escrow is an error, not "no escrow"', threw)
+    const none = { request: async () => { const e = new Error('Requested ledger entry not found.'); e.data = { error: 'entryNotFound' }; throw e } }
+    ok('the ledger saying "no such escrow" is reported as exactly that',
+      (await S.verifyLenderEscrow(none, { owner: lender.address, sequence: 1, payee: payee.address, token, usd: 1, condition: c1.condition })).length === 1)
+    threw = false
+    try { await S.findTicketUse(down, loan.address, 5) } catch { threw = true }
+    ok('a dropped connection while reading a slot\'s history is an error, not "unused"', threw)
+    // Someone else's transaction that happens to use the same slot number on
+    // THEIR account must not be mistaken for the loan account's own.
+    const foreign = { request: async () => ({ result: { transactions: [
+      { validated: true, hash: 'F'.repeat(64), tx_json: { Account: payee.address, TicketSequence: 5, TransactionType: 'Payment' }, meta: { TransactionResult: 'tesSUCCESS' } },
+    ] } }) }
+    ok('another account\'s transaction with the same slot number is ignored', (await S.findTicketUse(foreign, loan.address, 5)) === null)
+    const own = { request: async () => ({ result: { transactions: [
+      { validated: true, hash: 'A'.repeat(64), tx_json: { Account: loan.address, TicketSequence: 5, TransactionType: 'Payment' }, meta: { TransactionResult: 'tesSUCCESS' } },
+    ] } }) }
+    ok('the loan account\'s own transaction on that slot is found', (await S.findTicketUse(own, loan.address, 5))?.hash === 'A'.repeat(64))
+  }
 
   await client.disconnect()
   console.log(`\nAll ${passed} checks passed on the XRPL test network.`)

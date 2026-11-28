@@ -21,7 +21,7 @@ import type { Client } from 'xrpl'
 import { getConnectedClient } from './client'
 import { escrowConditionFor, finishDrawEscrow, isTestnet } from './escrow'
 import {
-  buildLenderEscrowCreate, buildReleasePayment, countersignAndSubmit, finishTokenEscrow,
+  buildLenderEscrowCreate, buildReleasePayment, countersignAndSubmit, findEscrowByCondition, finishTokenEscrow,
   issuerAllowsEscrow, ledgerErrorCode, loanTickets, SlotUsedUp, tokenAmount, tokenBalance, usdValue, verifyLenderEscrow,
   verifyLenderSignedRelease, verifyLoanAccount,
 } from './settlement'
@@ -299,32 +299,15 @@ export async function findExistingEscrow(o: {
   const token = settlementToken()
   const want = paymentCondition(o.drawRequestId, o.paymentId).condition.toUpperCase()
   return withClient(async (client) => {
-    let marker: unknown = undefined
-    for (let page = 0; page < 20; page++) {
-      const res = await client.request({
-        command: 'account_objects', account: o.lenderWallet, type: 'escrow', ledger_index: 'validated', limit: 200,
-        ...(marker ? { marker } : {}),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } as any)
-      const result = res.result as unknown as { account_objects?: Tx[]; marker?: unknown }
-      for (const obj of result.account_objects ?? []) {
-        if (obj.Account !== o.lenderWallet || String(obj.Condition ?? '').toUpperCase() !== want) continue
-        const created = await client.request({ command: 'tx', transaction: String(obj.PreviousTxnID) })
-        const r = created.result as unknown as Tx
-        const txj = (r.tx_json ?? r) as Tx
-        if (txj.TransactionType !== 'EscrowCreate') continue
-        const sequence = Number(txj.Sequence) || Number(txj.TicketSequence)
-        const problems = await verifyLenderEscrow(client, {
-          owner: o.lenderWallet, sequence, payee: o.payee, token, usd: o.amountUsd, condition: want,
-          minCancelAfter: new Date(Date.now() + 60 * 60 * 1000),
-        })
-        if (problems.length) continue
-        return { escrowOwner: o.lenderWallet, escrowSequence: sequence, escrowTxnHash: String(r.hash ?? obj.PreviousTxnID) }
-      }
-      marker = result.marker
-      if (!marker) return null
-    }
-    throw new Error('The lender\'s wallet holds too many escrows to search in one go')
+    const found = await findEscrowByCondition(client, o.lenderWallet, want)
+    if (!found) return null
+    // It must be this payment in every respect before it is taken on.
+    const problems = await verifyLenderEscrow(client, {
+      owner: o.lenderWallet, sequence: found.sequence, payee: o.payee, token, usd: o.amountUsd, condition: want,
+      minCancelAfter: new Date(Date.now() + 60 * 60 * 1000),
+    })
+    if (problems.length) return null
+    return { escrowOwner: o.lenderWallet, escrowSequence: found.sequence, escrowTxnHash: found.hash }
   })
 }
 

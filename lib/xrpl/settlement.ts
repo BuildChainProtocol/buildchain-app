@@ -314,6 +314,37 @@ export async function finishTokenEscrow(client: Client, releaser: Wallet, o: {
   }
 }
 
+/**
+ * An escrow owned by `owner` that carries `condition`, if one is on the
+ * ledger. A payment's release condition is unique to it, so this finds that
+ * payment's escrow even when the request that created it was lost track of.
+ * Returns its sequence and creating transaction. A failed read throws: no
+ * answer is never taken as "none".
+ */
+export async function findEscrowByCondition(client: Client, owner: string, condition: string): Promise<{ sequence: number; hash: string } | null> {
+  const want = condition.toUpperCase()
+  let marker: unknown = undefined
+  for (let page = 0; page < 20; page++) {
+    const res = await client.request({
+      command: 'account_objects', account: owner, type: 'escrow', ledger_index: 'validated', limit: 200,
+      ...(marker ? { marker } : {}),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    } as any)
+    const result = res.result as unknown as { account_objects?: Tx[]; marker?: unknown }
+    for (const obj of result.account_objects ?? []) {
+      if (obj.Account !== owner || String(obj.Condition ?? '').toUpperCase() !== want) continue
+      const created = await client.request({ command: 'tx', transaction: String(obj.PreviousTxnID) })
+      const r = created.result as unknown as Tx
+      const txj = (r.tx_json ?? r) as Tx
+      if (txj.TransactionType !== 'EscrowCreate') continue
+      return { sequence: Number(txj.Sequence) || Number(txj.TicketSequence), hash: String(r.hash ?? obj.PreviousTxnID) }
+    }
+    marker = result.marker
+    if (!marker) return null
+  }
+  throw new Error('This wallet holds too many escrows to search in one go')
+}
+
 // ── Method B: two-signature loan account ──────────────────────────────────────
 
 /**
@@ -523,7 +554,8 @@ export async function countersignAndSubmit(client: Client, buildchain: Wallet, l
       // payment that went through must not be mistaken for one that did not,
       // or the payee could be paid twice. Any failed read here throws, and
       // the caller leaves the payment as it is.
-      for (let i = 0; i < 4; i++) {
+      let stillThere = false
+      for (let i = 0; i < 7; i++) {
         const used = await findTicketUse(client, account, ticket)
         if (used) {
           if (used.hash === hash && used.result === 'tesSUCCESS') return { hash }
@@ -531,13 +563,16 @@ export async function countersignAndSubmit(client: Client, buildchain: Wallet, l
           // and failed there: this signature can never pay.
           throw new SlotUsedUp(used.hash === hash ? used.result : 'the slot was used by another transaction')
         }
-        // Not in the history. If the slot is still on the ledger, nothing
-        // has happened yet: an ordinary failure, safe to try again.
-        if ((await loanTickets(client, account)).includes(ticket)) throw err
-        // Slot gone and no record yet: the transaction may be between
-        // submission and validation. Look again shortly.
+        // Not in the validated history yet. The ledger refused this try
+        // because the slot is spoken for, so something that uses it is on its
+        // way in (an earlier try, sent moments ago) even if the last
+        // validated ledger still shows the slot. Wait for it to land.
+        stillThere = (await loanTickets(client, account)).includes(ticket)
         await new Promise(res => setTimeout(res, 2500))
       }
+      // After several ledgers the slot is still there and nothing used it:
+      // nothing happened. An ordinary failure, safe to try again later.
+      if (stillThere) throw err
       throw new Error('The release slot is gone from the ledger but no transaction that used it was found. Left as it is so nothing can be paid twice; this needs a person to look.')
     }
     // A transaction that used the account's own sequence, not a slot (adding

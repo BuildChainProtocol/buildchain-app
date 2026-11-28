@@ -46,7 +46,7 @@ import { drawFundedEmail } from '@/lib/email/templates'
 // about 35 seconds in the worst case (24 waiting on the ledger, then reading
 // its history), so a run starts no new payment after 22 seconds and hands
 // the rest to a fresh run.
-const PAY_BUDGET_MS = 22 * 1000
+const PAY_BUDGET_MS = 16 * 1000
 const MAX_HOPS = 12
 
 /**

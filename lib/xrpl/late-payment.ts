@@ -18,7 +18,7 @@ import { ledgerName, pilotNote } from '@/lib/network'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-const BUDGET_MS = 22 * 1000
+const BUDGET_MS = 16 * 1000
 
 /** `admin` is the service-key client. */
 export async function releaseLatePayments(admin: any, drawId: string): Promise<{ paid: number; problems: string[] }> {
