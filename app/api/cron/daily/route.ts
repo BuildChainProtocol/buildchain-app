@@ -172,6 +172,18 @@ export async function GET(req: NextRequest) {
       }
     }
 
+    //    A fee taken on the ledger whose fee line does not say so yet.
+    {
+      const { data: taken } = await db.from('draw_payments').select('draw_request_id')
+        .eq('kind', 'protocol_fee').eq('status', 'released').gt('released_at', old(7 * 24 * 60)).limit(50)
+      const { syncFeeCollection } = await import('@/lib/fees')
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      for (const p of (taken ?? []) as any[]) {
+        try { if (await syncFeeCollection(db, p.draw_request_id)) fixed.push('A fee taken on the ledger was written onto its fee line') }
+        catch { /* tried again tomorrow */ }
+      }
+    }
+
     // c. Signatures and funding requests that have been open too long.
     //    A payee still to be signed for is told by its own payment row.
     const { data: stale } = await db.from('draw_payments')

@@ -66,7 +66,7 @@ export async function releaseLatePayments(admin: any, drawId: string): Promise<{
         // Paid on the ledger: recorded, added to the draw and to the loan, in one step.
         const { data: recorded, error: recErr } = await admin.rpc('record_late_release', { p_payment_id: p.id, p_txn_hash: done.txnHash })
         if (recErr) throw new Error(`paid (${done.txnHash}) but could not be recorded: ${recErr.message}`)
-        if (recorded === true) paid++
+        if (recorded === true && p.kind !== 'protocol_fee') paid++
       } catch (err) {
         const m = err instanceof Error ? err.message : String(err)
         if (err instanceof ReleaseNeedsNewSignature || err instanceof PaymentCannotRelease) {
@@ -93,6 +93,9 @@ export async function releaseLatePayments(admin: any, drawId: string): Promise<{
 
   try { await announceLatePayments(admin, drawId) }
   catch (err) { console.warn('[late payment] announcing failed (the daily check repeats it):', err instanceof Error ? err.message : err) }
+  // A fee signed for after the draw closed has just been taken: its line says so.
+  try { const { syncFeeCollection } = await import('@/lib/fees'); await syncFeeCollection(admin, drawId) }
+  catch (err) { console.warn('[late payment] fee record not updated (the daily check repeats it):', err instanceof Error ? err.message : err) }
 
   if (problems.length) {
     try {

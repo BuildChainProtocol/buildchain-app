@@ -315,13 +315,17 @@ export default function InvoiceView({ id, admin = false }: { id: string; admin?:
           {inv.status !== 'void' && inv.status !== 'paid' && (
             <>
               <div className={`${label} mt-4`} style={{ color: 'var(--bc-muted)' }}>How to pay</div>
-              <div className="mt-1 text-sm">Pay by bank transfer using the invoice number as the reference. Payment details are sent with the invoice.</div>
+              <div className="mt-1 text-sm">
+                {inv.stripe_hosted_url && Number(inv.amount_due) > 0
+                  ? 'Pay online with the button above, on a secure page run by Stripe. To pay by bank transfer instead, write to info@buildchain.finance for the details and use the invoice number as the reference.'
+                  : 'To pay by bank transfer, write to info@buildchain.finance for the details and use the invoice number as the reference.'}
+              </div>
             </>
           )}
         </div>
 
         <div className="px-6 py-4 text-xs" style={{ color: 'var(--bc-muted)' }}>
-          Fees are {terms?.rate ?? '0.30%'} of each amount released, invoiced monthly. The first draw released for you is free.
+          Fees are {terms?.rate ?? '0.30%'} of each amount released and are paid on the ledger with each draw. This invoice covers a fee that was not paid that way. The first draw released for you is free.
         </div>
       </div>
     </div>

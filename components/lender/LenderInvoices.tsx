@@ -50,7 +50,7 @@ export default function LenderInvoices() {
       <div className="px-6 py-4 border-b" style={{ borderColor: 'var(--bc-border)' }}>
         <h3 className="uppercase">Invoices</h3>
         <div className="mt-1 text-sm" style={{ color: 'var(--bc-muted)' }}>
-          Protocol fees are invoiced monthly, after the month ends. Nothing is charged from this page.
+          The protocol fee is paid on the ledger with each draw you fund. A fee that was not paid that way is invoiced here after the month ends. Nothing is charged from this page.
         </div>
       </div>
       <div className="overflow-x-auto">

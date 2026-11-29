@@ -4,6 +4,7 @@
   "devCommand": "next dev",
   "installCommand": "npm install",
   "crons": [
-    { "path": "/api/cron/daily", "schedule": "17 9 * * *" }
+    { "path": "/api/cron/daily", "schedule": "17 9 * * *" },
+    { "path": "/api/cron/billing", "schedule": "47 10 * * *" }
   ]
 }

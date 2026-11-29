@@ -21,6 +21,7 @@ interface Summary {
   totalUsd: number
   payableUsd: number
   heldUsd: number
+  feeUsd?: number
   signed: number
   toSign: number
 }
@@ -398,7 +399,12 @@ export default function SignDrawPanel({ drawId, onApprove, onClose }: {
                   {escrow ? 'Locked in escrow from your wallet' : 'Authorized from the loan account'}
                 </div>
                 {toSign > 1 && (
-                  <div className="mt-1 text-xs" style={{ color: 'var(--bc-muted)' }}>{toSign} payees, one signature each</div>
+                  <div className="mt-1 text-xs" style={{ color: 'var(--bc-muted)' }}>{toSign} payments, one signature each</div>
+                )}
+                {(summary.feeUsd ?? 0) > 0 && (
+                  <div className="mt-1 text-xs" style={{ color: 'var(--bc-muted)' }}>
+                    Plus {usd(summary.feeUsd ?? 0)}, the BuildChain protocol fee. It is the last payment you sign and is taken only when this draw is released.
+                  </div>
                 )}
 
                 <div className="mt-6 flex items-baseline justify-between gap-3">

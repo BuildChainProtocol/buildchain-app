@@ -1,67 +1,59 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { serviceClient } from '@/lib/supabase/service'
 import { verifyStripeWebhook } from '@/lib/stripe'
-import { onTestNetwork } from '@/lib/network'
 import { alertOwner } from '@/lib/alerts'
+import { applyStripePaid, tellLenderPaymentFailed } from '@/lib/billing'
 
-// Stripe tells BuildChain when a fee invoice has been paid.
+// Stripe tells BuildChain what happened to a fee invoice and to the money.
 //
-// Only a request signed with this endpoint's Stripe signing secret is
-// believed. An invoice is marked paid only if Stripe's invoice id is the one
-// BuildChain stored for it when it was sent, it is still "sent", and the
-// amount Stripe collected is the amount due. Anything else that names one of
-// our invoices is put in front of the owner instead of being dropped.
+//   invoice.paid             mark our invoice paid (the rules are in lib/billing.ts)
+//   invoice.payment_failed   tell the lender and the owner; the invoice stays due
+//   charge.dispute.created   tell the owner: a payer disputed a payment with their bank
+//   payout.paid / .failed    tell the owner money is on its way to the bank, or was sent back
+//
+// Only a request signed with this endpoint's Stripe signing secret is believed.
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
+
+const usdCents = (n: unknown) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(Number(n ?? 0) / 100)
+const day = (unix: unknown) => new Date(Number(unix ?? 0) * 1000).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
 
 export async function POST(req: NextRequest) {
   const raw = await req.text()
   const event = verifyStripeWebhook(raw, req.headers.get('stripe-signature'))
   if (!event) return NextResponse.json({ error: 'Signature not accepted' }, { status: 400 })
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const o = event.data.object as any
+  const test = o?.livemode === false ? ' (Stripe test mode: no real money)' : ''
+  const tell = async (kind: 'attention' | 'info', title: string, body: string, details: Record<string, unknown>) => {
+    try { await alertOwner({ kind, title, body, link: '/admin/fees', details }) } catch { /* nothing more to do */ }
+  }
 
   if (event.type === 'invoice.paid') {
-    const inv = event.data.object as { id?: string; metadata?: Record<string, string>; amount_paid?: number; total?: number; amount_remaining?: number; livemode?: boolean }
-    // "Paid" means the whole invoice is settled. Part of it can come from a
-    // credit balance the customer holds in Stripe, so the card amount alone
-    // (amount_paid) can be less than the invoice: what must match is the
-    // invoice's total, with nothing left owing.
-    const billed = Number(inv.total ?? inv.amount_paid)
-    const fromCredit = Math.max(0, billed - Number(inv.amount_paid ?? billed))
-    const bcId = inv.metadata?.bc_invoice_id
-    if (inv.id && bcId) {
-      const admin = serviceClient()
-      const { data: ours, error: readErr } = await admin.from('fee_invoices')
-        .select('id, number, status, amount_due, stripe_invoice_id').eq('id', bcId).maybeSingle()
-      // A database failure is answered with an error so Stripe sends it again.
-      if (readErr) return NextResponse.json({ error: 'Could not read the invoice' }, { status: 500 })
-      const warn = async (title: string, body: string) => {
-        try { await alertOwner({ title, body, link: '/admin/fees', details: { stripe_invoice: inv.id, invoice: bcId } }) } catch { /* nothing more to do */ }
-      }
-      if (!ours || ours.stripe_invoice_id !== inv.id) {
-        await warn('Stripe reported a payment BuildChain cannot match', 'A Stripe invoice that names a BuildChain invoice was paid, but it is not the one on file for it. Nothing was marked paid. Look at it in Stripe.')
-      } else if (inv.livemode === false && !onTestNetwork()) {
-        await warn(`A test-mode payment was reported for invoice ${ours.number}`, 'Stripe\'s test mode reported this invoice paid. No real money moved, so it was not marked paid.')
-      } else if (Math.round(Number(ours.amount_due) * 100) !== billed || Number(inv.amount_remaining ?? 0) !== 0) {
-        await warn(`Invoice ${ours.number}: Stripe settled a different amount`, `Stripe reports an invoice of ${(billed / 100).toFixed(2)} with ${(Number(inv.amount_remaining ?? 0) / 100).toFixed(2)} still owing, against ${Number(ours.amount_due).toFixed(2)} due here. It was not marked paid. Look at it in Stripe.`)
-      } else if (ours.status !== 'sent') {
-        // A repeat of a notice already handled says "paid" here too: that one is expected and quiet.
-        const { data: same } = await admin.from('fee_invoices').select('payment_reference').eq('id', bcId).single()
-        if (!(ours.status === 'paid' && String(same?.payment_reference ?? '').includes(inv.id))) {
-          await warn(`Invoice ${ours.number} was paid in Stripe but is "${ours.status}" here`, ours.status === 'paid'
-            ? 'It was already marked paid here another way, so it may have been paid twice (once by transfer, once online). Check and refund one if so.'
-            : 'It is not waiting for payment here, so the payment may need to be refunded in Stripe.')
-        }
-      } else {
-        const { data: updated, error } = await admin.from('fee_invoices').update({
-          status: 'paid', paid_at: new Date().toISOString(),
-          payment_reference: `Stripe ${inv.id}${inv.livemode === false ? ' (test mode)' : ''}${fromCredit ? ` (${(fromCredit / 100).toFixed(2)} of it from the customer's credit balance in Stripe)` : ''}`,
-        }).eq('id', bcId).eq('stripe_invoice_id', inv.id).eq('status', 'sent').select('id')
-        if (error) return NextResponse.json({ error: 'Could not record the payment' }, { status: 500 })
-        if (updated?.length) {
-          await warn(`Invoice ${ours.number} was paid`, `Stripe reports invoice ${ours.number} paid${inv.livemode === false ? ' (test mode: no real money)' : ''}.${fromCredit ? ` ${(fromCredit / 100).toFixed(2)} of it came from the customer's credit balance in Stripe, the rest by payment.` : ''}`)
-        }
-      }
+    // A database failure is answered with an error so Stripe sends it again.
+    if (await applyStripePaid(serviceClient(), o) === 'retry') return NextResponse.json({ error: 'Could not record the payment' }, { status: 500 })
+  } else if (event.type === 'invoice.payment_failed' && o?.metadata?.bc_invoice_id) {
+    const admin = serviceClient()
+    const { data: ours } = await admin.from('fee_invoices').select('id, number, status, amount_due, bill_to_name, bill_to_email, stripe_invoice_id, stripe_hosted_url, due_at')
+      .eq('id', o.metadata.bc_invoice_id).maybeSingle()
+    if (ours && ours.stripe_invoice_id === o.id && ours.status === 'sent') {
+      const told = await tellLenderPaymentFailed(ours)
+      await tell('attention', `A payment for invoice ${ours.number} did not go through${test}`,
+        `${ours.bill_to_name ?? 'The lender'} tried to pay invoice ${ours.number} and the payment failed or was returned by their bank. The invoice is still due. ${told ? 'They were emailed a link to pay again.' : 'They could not be emailed; you may want to contact them.'}`,
+        { stripe_invoice: o.id, invoice: ours.id })
     }
+  } else if (event.type === 'charge.dispute.created') {
+    await tell('attention', `A payment of ${usdCents(o?.amount)} was disputed${test}`,
+      'A payer told their bank or card company that a payment to BuildChain was not valid. Stripe holds the money until it is settled and gives a date to answer by. Open Stripe, then Disputes.',
+      { stripe_dispute: o?.id, stripe_charge: o?.charge, reason: o?.reason })
+  } else if (event.type === 'payout.paid') {
+    await tell('info', `Stripe sent ${usdCents(o?.amount)} to the company bank account${test}`,
+      `Stripe paid out ${usdCents(o?.amount)}. It should show in the bank account on or about ${day(o?.arrival_date)}.`,
+      { stripe_payout: o?.id })
+  } else if (event.type === 'payout.failed') {
+    await tell('attention', `A Stripe payout of ${usdCents(o?.amount)} to the bank did not go through${test}`,
+      'The bank sent the money back to Stripe, usually because the bank account details in Stripe are wrong or the account is closed. Open Stripe, then Balances, then Payouts, and check the bank account.',
+      { stripe_payout: o?.id, reason: o?.failure_message ?? o?.failure_code })
   }
   // Every other event, and a repeat of one already handled, is acknowledged.
   return NextResponse.json({ received: true })

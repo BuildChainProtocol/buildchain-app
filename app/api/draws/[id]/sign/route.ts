@@ -5,6 +5,8 @@ import { waitUntil } from '@vercel/functions'
 import { isValidClassicAddress } from 'xrpl'
 import { cancelSignRequest, createSignRequest, getSignResult, isXamanConfigured } from '@/lib/xaman'
 import { loanCommitments } from '@/lib/loan-commitments'
+import { feeFor, feeToCollect, PROTOCOL_FEE_NAME } from '@/lib/fees'
+import { feeRatePercent } from '@/lib/fee-terms'
 import {
   confirmLenderSigning, findExistingEscrow, isTokenMethod, PayeeNotReady, prepareLenderSigning, SigningMismatch,
 } from '@/lib/xrpl/release'
@@ -19,6 +21,12 @@ import {
 //         payment and open the next; when none are left, the draw is locked
 //
 // A project on the pilot method (test_xrp) needs no signature: POST says so.
+//
+// When a fee applies, the last thing the lender signs on a draw is one more
+// payment: BuildChain's protocol fee, to BuildChain's wallet. It is on the
+// payment list with kind 'protocol_fee', is locked or authorized like a
+// payee's, and is released with them. It is not a payee: the draw's amounts
+// (what it pays out, what the loan has drawn) never include it.
 //
 // The caller's own session decides whether they may act on the draw. Writes
 // use the service key: the database refuses them from a signed-in user, and
@@ -54,6 +62,7 @@ const SIGNABLE_DRAW = ['submitted', 'pending', 'approved', 'funded']
 const NOT_RELEASED = 'settlement_state.is.null,settlement_state.neq.released'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
+const isFee = (r: any) => r?.kind === 'protocol_fee'
 
 type Open = { paymentId: string; qrPng: string | null; url: string | null; pushed: boolean; cancelAfter: string | null }
 
@@ -103,17 +112,18 @@ function planPayees(draw: any) {
     const w = wallet(r.raw)
     return {
       payee_name: r.payee_name, sub_code: r.sub_code, bb_pay_app_id: r.bb_pay_app_id, amount: r.amount,
-      wallet: w, status: w ? 'pending' : 'held', held_reason: w ? null : reason(r.raw),
+      wallet: w, status: w ? 'pending' : 'held', held_reason: w ? null : reason(r.raw), kind: 'payee',
     }
   })
 }
 
 function view(draw: any, rows: any[], method: string) {
-  const sum = (f: (r: any) => boolean) => rows.filter(f).reduce((t, r) => t + Number(r.amount), 0)
+  // The totals are what the draw pays its payees; the fee is shown beside them.
+  const sum = (f: (r: any) => boolean) => rows.filter(r => !isFee(r) && f(r)).reduce((t, r) => t + Number(r.amount), 0)
   const out = (r: any) => r.status === 'held' || r.status === 'withdrawn'
   return {
     payments: rows.map(r => ({
-      id: r.id, name: r.payee_name, amount: Number(r.amount), wallet: r.wallet,
+      id: r.id, name: r.payee_name, amount: Number(r.amount), wallet: r.wallet, fee: isFee(r),
       // The screen knows: pending, awaiting_signature, locked, released, held, failed.
       status: r.status === 'releasing' ? 'locked' : r.status === 'withdrawn' ? 'held' : r.status,
       heldReason: r.status === 'withdrawn' ? 'You withdrew your approval for this payee' : r.held_reason ?? null,
@@ -121,6 +131,7 @@ function view(draw: any, rows: any[], method: string) {
     summary: {
       method, projectName: draw.projects?.name ?? null, requestNumber: draw.request_number,
       totalUsd: sum(() => true), payableUsd: sum(r => !out(r)), heldUsd: sum(out),
+      feeUsd: rows.filter(r => isFee(r) && !out(r)).reduce((t, r) => t + Number(r.amount), 0),
       signed: rows.filter(r => SIGNED.includes(r.status)).length,
       toSign: rows.filter(r => !out(r)).length,
     },
@@ -196,6 +207,18 @@ async function openNext(admin: any, draw: any, method: 'token_escrow' | 'two_sig
         .eq('id', next.id).eq('status', 'awaiting_signature')
     }
 
+    // The fee is signed last, for the payees actually signed for. If none
+    // was, no fee is taken.
+    if (isFee(next)) {
+      const base = rows.filter(r => !isFee(r) && SIGNED.includes(r.status)).reduce((t, r) => t + Number(r.amount), 0)
+      const due = feeFor(base)
+      if (!(due > 0)) { await release('held', 'No payee on this draw is signed for, so no fee is taken.'); continue }
+      if (cents(due) !== cents(next.amount)) {
+        await admin.from('draw_payments').update({ amount: due, updated_at: now() }).eq('id', next.id).eq('status', 'awaiting_signature')
+        next.amount = due
+      }
+    }
+
     let request: Awaited<ReturnType<typeof createSignRequest>> | null = null
     try {
       // If the lender has already locked this payee's money (an earlier
@@ -264,7 +287,9 @@ async function openNext(admin: any, draw: any, method: 'token_escrow' | 'two_sig
         multisign: plan.multisign,
         userToken: link?.user_token ?? null,
         identifier: `pay-${next.id}`.slice(0, 40),
-        instruction: `Draw ${draw.request_number}, ${draw.projects?.name}: ${plan.multisign ? 'authorize' : 'lock'} ${usd(Number(next.amount))} for ${next.payee_name}` +
+        instruction: isFee(next)
+          ? `Draw ${draw.request_number}, ${draw.projects?.name}: ${plan.multisign ? 'authorize' : 'lock'} ${usd(Number(next.amount))}, the BuildChain protocol fee (${feeRatePercent()} of what this draw pays). Taken only when the draw is released.`
+          : `Draw ${draw.request_number}, ${draw.projects?.name}: ${plan.multisign ? 'authorize' : 'lock'} ${usd(Number(next.amount))} for ${next.payee_name}` +
           (payable.length > 1 ? ` (${position} of ${payable.length})` : '') + '. Paid only after inspection and lien waiver are both recorded.',
       })
       const { error: sigErr } = await admin.from('payment_signatures').upsert({
@@ -317,12 +342,12 @@ function payLate(admin: any, drawId: string) {
 async function finalize(admin: any, draw: any, method: string): Promise<boolean> {
   const rows = await payments(admin, draw.id)
   if (rows.some(r => r.status === 'pending' || r.status === 'awaiting_signature')) return false
-  const signed = rows.filter(r => SIGNED.includes(r.status))
+  const signed = rows.filter(r => SIGNED.includes(r.status) && !isFee(r))
   if (!signed.length) return false
   // Every payee on the draw must be on the list, paid or not, before it is
   // locked: a payee missing from it would be missing from every report.
   const net = Number(draw.net_amount ?? draw.amount)
-  const listed = rows.reduce((t, r) => t + Number(r.amount), 0)
+  const listed = rows.filter(r => !isFee(r)).reduce((t, r) => t + Number(r.amount), 0)
   if (cents(listed) !== cents(net)) {
     throw new Error(`This draw's payment list adds up to ${usd(listed)}, not its net amount of ${usd(net)}, so it was not locked. Close this and open the draw again; if it repeats, contact BuildChain.`)
   }
@@ -424,6 +449,17 @@ export async function POST(_req: NextRequest, { params }: { params: { id: string
       // a request that was lost track of can still be found and picked up.
       // Two calls at once write the same list; a row the other call already
       // wrote is kept, not an error, and neither leaves a gap.
+      // The protocol fee, when one applies, is the last payment on the list.
+      const fee = await feeToCollect(admin, {
+        drawId: draw.id, lenderId: draw.projects?.lenders?.id, method,
+        payableUsd: planned.filter((p: any) => p.status === 'pending').reduce((t: number, p: any) => t + p.amount, 0),
+      })
+      if (fee) {
+        planned.push({
+          payee_name: PROTOCOL_FEE_NAME, sub_code: null, bb_pay_app_id: null, amount: fee.amount,
+          wallet: fee.wallet, status: 'pending', held_reason: null, kind: 'protocol_fee',
+        })
+      }
       let insErr: { message: string } | null = null
       for (let i = 0; i < planned.length && !insErr; i++) {
         const { data: kept, error: updErr } = await admin.from('draw_payments')

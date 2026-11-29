@@ -41,11 +41,12 @@ export async function holdUnsignedPayees(admin: any, drawId: string, olderThan: 
   if (!held) return { held, stillOpen, unlocked: false }
 
   // Nothing left to sign: the draw is locked again, for what is signed for.
-  const { data: rows } = await admin.from('draw_payments').select('status, amount').eq('draw_request_id', drawId)
+  const { data: rows } = await admin.from('draw_payments').select('status, amount, kind').eq('draw_request_id', drawId)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const all = (rows ?? []) as any[]
   if (all.some(r => r.status === 'pending' || r.status === 'awaiting_signature')) return { held, stillOpen, unlocked: false }
-  const signed = all.filter(r => SIGNED.includes(r.status))
+  // What the draw is locked for is its payees; the fee is not part of it.
+  const signed = all.filter(r => SIGNED.includes(r.status) && r.kind !== 'protocol_fee')
   if (!signed.length) return { held, stillOpen, unlocked: false }
   await admin.from('draw_requests').update({
     settlement_state: 'locked',

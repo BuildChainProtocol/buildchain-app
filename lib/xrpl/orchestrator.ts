@@ -60,7 +60,8 @@ const WORST_PAYMENT_MS = 42 * 1000
 async function ledgerPayments(supabase: any, drawId: string, method: string | null) {
   if (!isTokenMethod(method)) return null
   const { data } = await supabase.from('draw_payments').select('*').eq('draw_request_id', drawId).order('seq')
-  return ((data ?? []) as any[]).map(p => ({
+  // Payees only: BuildChain's own fee payment is not one of the draw's payees.
+  return ((data ?? []) as any[]).filter(p => p.kind !== 'protocol_fee').map(p => ({
     bc_payment_id: p.id as string,
     bb_pay_app_id: p.bb_pay_app_id ?? null,
     sub_code: p.sub_code ?? null,
@@ -259,6 +260,20 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number; /** 
         for (const p of list) {
           if (p.status === 'released') continue
           if (!['locked', 'failed', 'releasing'].includes(p.status)) continue      // held or withdrawn: not paid
+          // BuildChain's fee is taken only once a payee on this draw has been
+          // paid. While payees are still being paid it waits; if none can be,
+          // it is put on hold and nothing is taken.
+          if (p.kind === 'protocol_fee' && p.status !== 'releasing') {
+            const { data: others } = await supabase.from('draw_payments').select('status').eq('draw_request_id', drawId).eq('kind', 'payee')
+            const states = ((others ?? []) as any[]).map(o => o.status)
+            if (!states.includes('released')) {
+              if (!states.some(s => ['locked', 'failed', 'releasing', 'pending', 'awaiting_signature'].includes(s))) {
+                await supabase.from('draw_payments').update({ status: 'held', updated_at: stamp(), held_reason: 'No payee on this draw was paid, so no fee was taken.' })
+                  .eq('id', p.id).in('status', ['locked', 'failed'])
+              }
+              continue
+            }
+          }
           // No payment is started that could not finish before this run is stopped.
           // (The first payment of a run is always made: a run that pays nobody helps nobody.)
           if (Date.now() - startedAt > PAY_BUDGET_MS || (startedOne && opts.deadline && Date.now() + WORST_PAYMENT_MS > opts.deadline)) { outOfTime = true; break }
@@ -379,7 +394,7 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number; /** 
       }
       // The lender may have started signing for a held payee while this ran.
       if (unsigned(now).length) throw new WaitingOnLender(`Waiting for the lender to sign for ${unsigned(now).length} payee(s)`)
-      const paid = now.filter(p => p.status === 'released')
+      const paid = now.filter(p => p.status === 'released' && p.kind !== 'protocol_fee')
       if (refused.length) {
         const { alertOwner } = await import('@/lib/alerts')
         await alertOwner({
@@ -571,7 +586,7 @@ export async function announceRelease(supabase: any, drawId: string, trigger: 'm
   // fee line and notice and is not counted here a second time.
   let paidAmount = tokenSettled ? Number(draw.settlement_amount ?? 0) : Number(draw.net_amount ?? draw.amount)
   if (tokenSettled) {
-    const { data: pays, error: paysErr } = await supabase.from('draw_payments').select('amount, late').eq('draw_request_id', drawId).eq('status', 'released')
+    const { data: pays, error: paysErr } = await supabase.from('draw_payments').select('amount, late').eq('draw_request_id', drawId).eq('status', 'released').eq('kind', 'payee')
     if (!paysErr && pays?.length) {
       paidAmount = Math.round((pays as any[]).filter(p => !p.late).reduce((t, p) => t + Number(p.amount), 0) * 100) / 100
     }

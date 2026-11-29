@@ -16,6 +16,8 @@ function esc(v: unknown): string {
 }
 
 export async function alertOwner(o: {
+  /** 'info' is news that needs nothing done (an invoice was paid); the default asks for attention */
+  kind?: 'attention' | 'info'
   /** short, plain: "A draw could not be released" */
   title: string
   /** what happened and what to do, in a sentence or two */
@@ -25,7 +27,8 @@ export async function alertOwner(o: {
   /** extra facts for the email */
   details?: Record<string, unknown>
 }): Promise<void> {
-  console.error(`[ALERT] ${o.title}: ${o.body}`, o.details ?? '')
+  if (o.kind === 'info') console.log(`[NOTICE] ${o.title}: ${o.body}`)
+  else console.error(`[ALERT] ${o.title}: ${o.body}`, o.details ?? '')
   try {
     const url = process.env.NEXT_PUBLIC_SUPABASE_URL
     const key = process.env.SUPABASE_SERVICE_ROLE_KEY
@@ -51,7 +54,7 @@ export async function alertOwner(o: {
     for (const address of to) {
       await sendEmail({
         to: address,
-        subject: `BuildChain needs attention: ${o.title}`,
+        subject: o.kind === 'info' ? `BuildChain: ${o.title}` : `BuildChain needs attention: ${o.title}`,
         html: `<div style="font-family:Arial,sans-serif;max-width:600px">
           <h2 style="margin:0 0 8px">${esc(o.title)}</h2>
           <p style="margin:0 0 16px">${esc(o.body)}</p>

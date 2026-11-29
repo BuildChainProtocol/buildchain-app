@@ -53,7 +53,8 @@ export async function GET(request: NextRequest, { params }: { params: { id: stri
   // no later redelivery of a notice, so this read is how the two are brought
   // back in step.
   const { onTestNetwork } = await import('@/lib/network')
-  const { data: pays } = await supabase.from('draw_payments').select('*').eq('draw_request_id', params.id).order('seq')
+  // Payees only: BuildChain's own fee payment is not one of the draw's payees.
+  const { data: pays } = await supabase.from('draw_payments').select('*').eq('draw_request_id', params.id).eq('kind', 'payee').order('seq')
   const testnet = onTestNetwork()
   // A pilot draw has no per-payee payments of its own: its single test escrow
   // stands for the whole draw. Once it is released, this read gives the same

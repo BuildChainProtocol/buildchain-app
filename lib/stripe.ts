@@ -4,8 +4,9 @@
  * BuildChain's own invoice (fee_invoices) stays the record. When Stripe is
  * set up, sending an invoice also creates the same invoice in Stripe so the
  * lender can pay it online, and Stripe tells us when it is paid
- * (app/api/webhooks/stripe). Without STRIPE_SECRET_KEY nothing here runs and
- * invoices are marked paid by hand, as before.
+ * (app/api/webhooks/stripe). The daily billing job (lib/billing.ts) also asks
+ * Stripe about every unpaid invoice, in case a notice was missed. Without
+ * STRIPE_SECRET_KEY nothing here runs and invoices are marked paid by hand.
  *
  * Plain HTTPS calls, no SDK. Nothing here stores card or bank details: the
  * lender enters those on Stripe's own page.
@@ -125,6 +126,17 @@ export async function openStripeInvoice(o: {
     return { invoice: finalized, customerId }
   }
   return { invoice, customerId }
+}
+
+/** A Stripe invoice as it stands now, with what has been settled on it. */
+export interface StripeInvoiceState extends StripeInvoice {
+  total?: number
+  amount_paid?: number
+  amount_remaining?: number
+  livemode?: boolean
+}
+export async function readStripeInvoice(stripeInvoiceId: string): Promise<StripeInvoiceState> {
+  return call<StripeInvoiceState>('GET', `/invoices/${stripeInvoiceId}`)
 }
 
 /** Void the Stripe copy of an invoice BuildChain has voided. A paid invoice cannot be voided. */

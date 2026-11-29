@@ -98,12 +98,12 @@ export default function InvoicesPanel() {
       <div className="px-6 py-4 border-b" style={{ borderColor: 'var(--bc-border)' }}>
         <h3 className="uppercase">Invoices</h3>
         <div className="mt-1 text-sm" style={{ color: 'var(--bc-muted)' }}>
-          An invoice is built after the month ends, sent to the lender&apos;s billing email, and marked paid when the money arrives. Nothing is charged automatically.
+          The fee is taken on the ledger with each draw and you are emailed each time. Invoices are only for a fee that was not taken that way, and they run themselves too. After each month ends, any such invoice is built and emailed with a link to pay online, reminders go out before and after the due date, and an invoice is marked paid when Stripe reports the payment. You are emailed when invoices go out, when one is paid, when one is past due, and a summary each month. Only a payment by bank transfer has to be marked paid by hand.
         </div>
       </div>
 
       <form onSubmit={build} className="px-6 py-5 border-b" style={{ borderColor: 'var(--bc-border)' }}>
-        <div className={`${label} mb-3`} style={{ color: 'var(--bc-muted)' }}>Build an invoice</div>
+        <div className={`${label} mb-3`} style={{ color: 'var(--bc-muted)' }}>Build an invoice by hand (you then send it yourself)</div>
         <div className="flex flex-wrap items-end gap-3">
           <div className="flex-1 min-w-[200px] max-w-sm">
             <label htmlFor="invoice-lender" className="text-xs" style={{ color: 'var(--bc-muted)' }}>Lender</label>

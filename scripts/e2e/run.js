@@ -269,7 +269,7 @@ async function main() {
   }
   if (!bank) throw new Error('The test network faucet would not fund a wallet. Try again later.')
   const bankXrp = Number(await client.getXrpBalance(bank.address))
-  const names = ['issuer', 'lender', 'bc', 'gc', 'sub1', 'sub2', 'sub3', 'loan']
+  const names = ['issuer', 'lender', 'bc', 'gc', 'sub1', 'sub2', 'sub3', 'loan', 'feeW']
   const need = { loan: 14, bc: 26, lender: 8 }
   const total = names.reduce((t, n) => t + (need[n] || 5), 0)
   if (bankXrp < total + 3) throw new Error(`The faucet gave ${bankXrp} test XRP; the rig needs ${total + 3}`)
@@ -278,12 +278,12 @@ async function main() {
     made[n] = Wallet.generate()
     await ledgerSend(bank, { TransactionType: 'Payment', Account: bank.address, Destination: made[n].address, Amount: xrpToDrops(String(need[n] || 5)) })
   }
-  const { issuer, lender, bc, gc, sub1, sub2, sub3, loan } = made
+  const { issuer, lender, bc, gc, sub1, sub2, sub3, loan, feeW } = made
   const token = { currency: 'RLUSD', issuer: issuer.address }
   const trust = w => ledgerSend(w, { TransactionType: 'TrustSet', Account: w.address, LimitAmount: { currency: S.currencyCode('RLUSD'), issuer: issuer.address, value: '1000000000' } })
   await ledgerSend(issuer, { TransactionType: 'AccountSet', Account: issuer.address, SetFlag: 8 })
   await ledgerSend(issuer, { TransactionType: 'AccountSet', Account: issuer.address, SetFlag: S.ASF_ALLOW_TRUST_LINE_LOCKING })
-  await Promise.all([trust(lender), trust(gc), trust(sub1), trust(sub3)])        // sub2 is NOT set up
+  await Promise.all([trust(lender), trust(gc), trust(sub1), trust(sub3), trust(feeW)])        // sub2 is NOT set up
   await ledgerSend(issuer, { TransactionType: 'Payment', Account: issuer.address, Destination: lender.address, Amount: S.tokenAmount(token, 500000) })
   await S.setUpLoanAccount(client, loan, { lender: lender.address, buildchain: bc.address, token, tickets: 20 })
   await ledgerSend(lender, { TransactionType: 'Payment', Account: lender.address, Destination: loan.address, Amount: S.tokenAmount(token, 200000) })
@@ -347,6 +347,8 @@ async function main() {
     SETTLEMENT_TOKEN_ISSUER: issuer.address, SETTLEMENT_TOKEN_CURRENCY: 'RLUSD',
     XAMAN_API_KEY: 'rig', XAMAN_API_SECRET: 'rig', XAMAN_API_BASE: `http://127.0.0.1:${XAMAN_PORT}`,
     CRON_SECRET, VERCEL: '',
+    // Fees are in force for the rig's dollar-token draws; a lender is charged only after accepting the terms (scenario 10).
+    PROTOCOL_FEES_ACTIVE: 'true', PROTOCOL_FEE_ON_TESTNET: 'true', PROTOCOL_FEE_WALLET: feeW.address,
     RESEND_API_KEY: 're_rig', EMAIL_FROM: 'BuildChain <rig@rig.test>', RESEND_BASE_URL: `http://127.0.0.1:${MAIL_PORT}`,
     STRIPE_SECRET_KEY: 'sk_test_rig', STRIPE_API_BASE: `http://127.0.0.1:${STRIPE_PORT}/v1`, STRIPE_WEBHOOK_SECRET: STRIPE_HOOK_SECRET,
     BUILDINGBLOCK_WEBHOOK_URL: `http://127.0.0.1:${BB_PORT}`, BUILDINGBLOCK_WEBHOOK_SECRET: BB_SECRET, BUILDINGBLOCK_API_KEY: BB_API_KEY,
@@ -948,6 +950,198 @@ async function main() {
       ok('a fee line from an earlier month that was never invoiced is picked up by the next invoice', b4.status === 201 && cents(i4.amount_due) === 9000 && cents(i4.released_total) === 3000000, `${b4.status} ${i4.amount_due} on ${i4.released_total}`)
       const pilotLines = await one(db.from('fee_accruals').select('id, invoice_id').eq('network', 'testnet'))
       ok('fee lines from the test network are never put on an invoice', pilotLines.every(l => l.invoice_id == null), `${pilotLines.length} test-network lines`)
+    }
+
+    // ── 9. Billing that runs itself ───────────────────────────────────────────
+    if (want('9')) {
+      console.log('\n9. Billing with nobody pressing anything: build, send, settle, remind, report')
+      const billing = async () => (await fetch(APP + '/api/cron/billing', { headers: { Authorization: `Bearer ${CRON_SECRET}`, Connection: 'close' } })).json()
+      const DAY = 24 * 3600 * 1000
+      const n = new Date()
+      const lastMonth = new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth() - 1, 15)).toISOString()
+      const prevDay = new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth() - 1, 1)).toISOString().slice(0, 10)
+      const bank = (name, email) => one(db.from('lenders').insert({ company_name: name, email, billing_email: email || null }).select().single())
+      const line = async (lenderId, released, o = {}) => {
+        const at = o.at || lastMonth
+        const dr = await one(db.from('draw_requests').insert({ project_id: projB.id, amount: released, net_amount: released, status: 'funded', funded_at: at, release_announced_at: at, settlement_method: 'two_signature', settlement_amount: released, submitted_by: borrowerUser }).select().single())
+        return one(db.from('fee_accruals').insert({ draw_request_id: dr.id, project_id: projB.id, lender_id: lenderId, released_at: at, release_amount: released, rate_bps: 30, fee_amount: Math.round(released * 0.3) / 100,
+          waived: !!o.waived, waiver_reason: o.waived ? 'First draw free' : null, settlement_method: 'two_signature', network: o.network || 'mainnet',
+          ...(o.collected ? { collected_amount: Math.round(released * 0.3) / 100, collected_at: at, collected_txn_hash: 'RIG' + crypto.randomBytes(8).toString('hex') } : {}) }).select().single())
+      }
+      const invOf = async lenderId => (await one(db.from('fee_invoices').select('*').eq('lender_id', lenderId).neq('status', 'void').order('created_at')))
+      const toOwner = from => mail.slice(from).filter(m => /admin@rig\.test/.test(m.to))
+      const to = (from, who) => mail.slice(from).filter(m => m.to.includes(who))
+
+      const A = await bank('Auto Bank A', 'ap@auto-a.rig.test')        // owes a fee
+      const B = await bank('Auto Bank B', 'ap@auto-b.rig.test')        // every fee waived
+      const C = await bank('Auto Bank C', '')                          // no billing email yet
+      await line(A.id, 200000)
+      const takenOnLedger = await line(A.id, 40000, { collected: true })
+      await line(A.id, 70000, { network: 'testnet' })
+      const thisMonth = await line(A.id, 90000, { at: new Date().toISOString() })
+      await line(B.id, 50000, { waived: true })
+      await line(C.id, 100000)
+
+      const unsigned = await (await fetch(APP + '/api/cron/billing', { headers: { Connection: 'close' } })).json()
+      ok('the billing job does nothing for a caller who is not the scheduler', unsigned.billing === 'skipped' && (await invOf(A.id)).length === 0, JSON.stringify(unsigned.billing))
+
+      let m0 = mail.length
+      const r1 = await billing()
+      let [a] = await invOf(A.id); const [b] = await invOf(B.id); let [c] = await invOf(C.id)
+      const sa = a && stripe.invoices.get(a.stripe_invoice_id)
+      ok('with nobody signed in, last month\'s invoice is built and sent, with a pay link, for a lender who owes a fee',
+        !!a && a.status === 'sent' && a.created_by == null && a.period_start === prevDay && cents(a.amount_due) === 60000 && !!sa && sa.status === 'open' && sa.amount_due === 60000
+        && to(m0, 'ap@auto-a.rig.test').length === 1 && to(m0, 'ap@auto-a.rig.test')[0].html.includes(sa.hosted_invoice_url), `${a && a.status} ${a && a.amount_due} ${JSON.stringify(r1.billing)}`)
+      const stillOpen = await one(db.from('fee_accruals').select('invoice_id').eq('id', thisMonth.id).single())
+      const pilot = await one(db.from('fee_accruals').select('invoice_id').eq('lender_id', A.id).eq('network', 'testnet'))
+      ok('a fee from the month still running, and one from the test network, are left off it', stillOpen.invoice_id == null && pilot.every(l => l.invoice_id == null))
+      const taken = await one(db.from('fee_accruals').select('invoice_id').eq('id', takenOnLedger.id).single())
+      ok('a fee already taken on the ledger with its draw is never invoiced', taken.invoice_id == null && cents(a.released_total) === 20000000, `${taken.invoice_id} ${a.released_total}`)
+      ok('a lender whose fees were all waived gets a statement with nothing to pay, closed at once and never opened in Stripe',
+        !!b && b.status === 'paid' && cents(b.amount_due) === 0 && !b.stripe_invoice_id && /Nothing was due/.test(b.payment_reference) && to(m0, 'ap@auto-b.rig.test').some(x => /nothing to pay/.test(x.subject)), `${b && b.status} ${b && b.payment_reference}`)
+      ok('an invoice that cannot be sent (no billing email) stays a draft, and the owner is told which one and why',
+        !!c && c.status === 'draft' && r1.billing.problems.some(x => x.includes(c.number) && /billing email/.test(x)) && toOwner(m0).some(x => /needs attention: Billing/.test(x.subject) && x.html.includes(c.number)), JSON.stringify(r1.billing.problems))
+      ok('the owner is emailed what went out', toOwner(m0).some(x => /^BuildChain: 2 invoices sent: \$600\.00 billed/.test(x.subject)), toOwner(m0).map(x => x.subject).join(' | '))
+      const runsEarly = await one(db.from('billing_runs').select('month').eq('month', prevDay))
+      ok('the monthly summary waits until every invoice for the month has gone out', runsEarly.length === 0 && !toOwner(m0).some(x => /Billing for/.test(x.subject)))
+
+      m0 = mail.length
+      await billing()
+      ok('running it again sends nothing twice: one invoice, one Stripe invoice, one email per lender',
+        (await invOf(A.id)).length === 1 && [...stripe.invoices.values()].filter(x => x.metadata.bc_invoice_id === a.id).length === 1 && to(m0, 'ap@auto-a.rig.test').length === 0 && to(m0, 'ap@auto-b.rig.test').length === 0)
+
+      // The owner adds the missing billing email; the next run finishes the month.
+      await one(db.from('lenders').update({ billing_email: 'ap@auto-c.rig.test' }).eq('id', C.id).select())
+      m0 = mail.length
+      const r3 = await billing();
+      [c] = await invOf(C.id)
+      const runs = await one(db.from('billing_runs').select('month, summary').eq('month', prevDay))
+      ok('once the billing email is on file the waiting invoice goes out on the next run', c.status === 'sent' && c.bill_to_email === 'ap@auto-c.rig.test' && to(m0, 'ap@auto-c.rig.test').length === 1, `${c.status} ${JSON.stringify(r3.billing)}`)
+      ok('with the month fully invoiced, the owner gets one summary of what was billed, collected and is waiting',
+        runs.length === 1 && Number(runs[0].summary.billed) >= 900 && Number(runs[0].summary.outstanding) >= 900 && toOwner(m0).filter(x => /^BuildChain: Billing for .*invoiced/.test(x.subject)).length === 1, JSON.stringify(runs[0] && runs[0].summary))
+      m0 = mail.length
+      await billing()
+      ok('the summary is sent once a month, not once a day', !toOwner(m0).some(x => /Billing for/.test(x.subject)))
+
+      // A payment whose notice from Stripe never arrived.
+      Object.assign(sa, { status: 'paid', total: 60000, amount_paid: 60000, amount_remaining: 0, livemode: false })
+      m0 = mail.length
+      await billing();
+      [a] = await invOf(A.id)
+      ok('a payment whose notice was missed is found by asking Stripe, the invoice is marked paid and the owner is told',
+        a.status === 'paid' && String(a.payment_reference).includes(sa.id) && toOwner(m0).some(x => /^BuildChain: Auto Bank A paid invoice/.test(x.subject)), `${a.status} ${toOwner(m0).map(x => x.subject).join(' | ')}`)
+
+      // Reminders: a week before the due date, when it passes due, then weekly.
+      const move = fields => one(db.from('fee_invoices').update(fields).eq('id', c.id).select())
+      await move({ due_at: new Date(Date.now() + 5 * DAY).toISOString() })
+      m0 = mail.length
+      await billing(); await billing()
+      ok('the lender gets one reminder in the week before the due date, with the pay link',
+        to(m0, 'ap@auto-c.rig.test').length === 1 && /^Reminder: BuildChain invoice/.test(to(m0, 'ap@auto-c.rig.test')[0].subject) && to(m0, 'ap@auto-c.rig.test')[0].html.includes('stripe.rig/pay/'), to(m0, 'ap@auto-c.rig.test').map(x => x.subject).join(' | '))
+      await move({ due_at: new Date(Date.now() - 2 * DAY).toISOString(), last_reminder_at: new Date(Date.now() - 6 * DAY).toISOString() })
+      m0 = mail.length
+      await billing(); await billing()
+      ok('when it passes due the lender gets one past-due notice and the owner is told',
+        to(m0, 'ap@auto-c.rig.test').length === 1 && /^Past due:/.test(to(m0, 'ap@auto-c.rig.test')[0].subject) && toOwner(m0).filter(x => /past due/.test(x.subject)).length === 1, mail.slice(m0).map(x => x.subject).join(' | '))
+      await move({ last_reminder_at: new Date(Date.now() - 8 * DAY).toISOString() })
+      m0 = mail.length
+      await billing()
+      ok('a past-due invoice is chased again each week until it is paid', to(m0, 'ap@auto-c.rig.test').length === 1 && (await invOf(C.id))[0].reminders_sent === 3, String((await invOf(C.id))[0].reminders_sent))
+
+      // What Stripe says about a failed payment and about money on its way to the bank.
+      const sc = stripe.invoices.get(c.stripe_invoice_id)
+      m0 = mail.length
+      const failed = await stripeSays('invoice.payment_failed', { id: sc.id, metadata: sc.metadata, livemode: false })
+      ok('a payment that fails leaves the invoice due, and both the lender and the owner are told',
+        failed === 200 && (await invOf(C.id))[0].status === 'sent' && to(m0, 'ap@auto-c.rig.test').some(x => /did not go through/.test(x.subject)) && toOwner(m0).some(x => /needs attention: A payment for invoice/.test(x.subject)), mail.slice(m0).map(x => x.subject).join(' | '))
+      m0 = mail.length
+      const payout = await stripeSays('payout.paid', { id: 'po_rig', amount: 123456, arrival_date: Math.floor(Date.now() / 1000) + 2 * 86400, livemode: false })
+      const bounced = await stripeSays('payout.failed', { id: 'po_rig2', amount: 5000, failure_code: 'account_closed', livemode: false })
+      ok('the owner is emailed when Stripe sends money to the bank, and when a payout is sent back',
+        payout === 200 && bounced === 200 && toOwner(m0).some(x => /^BuildChain: Stripe sent \$1,234\.56 to the company bank account/.test(x.subject)) && toOwner(m0).some(x => /needs attention: A Stripe payout of \$50\.00/.test(x.subject)), toOwner(m0).map(x => x.subject).join(' | '))
+
+      // A fee written late for a month already invoiced waits for the next invoice; it is not lost and not double-billed.
+      const lateLine = await line(A.id, 30000)
+      const r9 = await billing()
+      const waits = await one(db.from('fee_accruals').select('invoice_id').eq('id', lateLine.id).single())
+      ok('a fee written after its month was invoiced waits for next month\'s invoice', waits.invoice_id == null && (await invOf(A.id)).length === 1 && r9.billing.problems.length === 0, JSON.stringify(r9.billing))
+    }
+
+    // ── 10. The fee is taken on the ledger, with the draw ─────────────────────
+    if (want('10')) {
+      console.log('\n10. The protocol fee rides with the draw: first draw free, then taken at release, on both methods')
+      const version = /FEE_TERMS_VERSION = '([^']+)'/.exec(fs.readFileSync(path.join(root, 'lib', 'fees.ts'), 'utf8'))[1]
+      const before = await newDraw(projB, [{ sub_name: 'Rig Builders', wallet: gc.address, amount: 500, bb_pay_app_id: 900 }])
+      const s0 = await signDraw(before.id)
+      ok('a lender who has not accepted the fee terms is never asked to sign a fee', s0.asked === 1 && (await rows(before.id)).every(x => x.kind === 'payee'), `${s0.asked} requests`)
+      await one(db.from('lenders').update({ fee_terms_version: version, fee_terms_accepted_at: new Date().toISOString(), first_free_draw_id: null }).eq('id', lenderRow.id).select())
+      const releaseIt = async d => {
+        await api('PATCH', `/api/draws/${d.id}`, cookie, { status: 'approved' })
+        await meetConditions(d)
+        await check(d.id)
+        for (let i = 0; i < 20 && (await drawNow(d.id)).status !== 'funded'; i++) { await sleep(3000); await check(d.id) }
+        for (let i = 0; i < 10 && !(await drawNow(d.id)).release_announced_at; i++) await sleep(1500)
+      }
+      const feeLine = async id => (await one(db.from('fee_accruals').select('*').eq('draw_request_id', id).is('payment_id', null)))[0] || {}
+      const toOwner = from => mail.slice(from).filter(m => /admin@rig\.test/.test(m.to))
+
+      // The first draw after accepting the terms is free.
+      let feeStart = await bal(feeW.address)
+      const d1 = await newDraw(projB, [{ sub_name: 'Rig Builders', wallet: gc.address, amount: 1000, bb_pay_app_id: 901 }])
+      const s1 = await signDraw(d1.id)
+      await releaseIt(d1)
+      let f1 = await feeLine(d1.id)
+      ok('the first draw is free: no fee to sign, none taken, and the fee line says why',
+        s1.asked === 1 && (await rows(d1.id)).length === 1 && (await drawNow(d1.id)).status === 'funded' && f1.waived === true && f1.waiver_reason === 'First draw free' && f1.collected_at == null && cents(await bal(feeW.address)) === cents(feeStart),
+        `${s1.asked} requests; ${f1.waived} ${f1.waiver_reason}`)
+
+      // The next draw carries the fee: two payees, then the fee, on the two-signature loan account.
+      const d2 = await newDraw(projB, [
+        { sub_name: 'Rig Builders', wallet: gc.address, amount: 2000, bb_pay_app_id: 902 },
+        { sub_name: 'Sub One', sub_code: 'S1', wallet: sub1.address, amount: 1000, bb_pay_app_id: 903 },
+      ])
+      const start = { fee: await bal(feeW.address), gc: await bal(gc.address), sub1: await bal(sub1.address), loan: await bal(loan.address), drawn: await drawn(projB.id) }
+      const s2 = await signDraw(d2.id)
+      let r2 = await rows(d2.id)
+      const feeRow = r2.find(x => x.kind === 'protocol_fee') || {}
+      let dn = await drawNow(d2.id)
+      const shown = (s2.last.find(x => x.json && x.json.summary) || { json: {} }).json.summary || {}
+      ok('the lender signs once per payee and once more for the fee: 0.30% of what the draw pays, to BuildChain\'s wallet',
+        s2.asked === 3 && r2.length === 3 && cents(feeRow.amount) === 900 && feeRow.wallet === feeW.address && feeRow.status === 'locked' && feeRow.seq === 3, `${s2.asked} requests; fee ${feeRow.amount} ${feeRow.status}`)
+      ok('the draw is locked for what it pays its payees; the fee is shown beside it, not inside it',
+        dn.settlement_state === 'locked' && cents(dn.settlement_amount) === 300000 && cents(shown.payableUsd) === 300000 && cents(shown.feeUsd) === 900, `${dn.settlement_amount} / ${shown.payableUsd} + ${shown.feeUsd}`)
+      ok('nothing is taken at signing', cents(await bal(feeW.address)) === cents(start.fee))
+      let m0 = mail.length
+      await releaseIt(d2)
+      dn = await drawNow(d2.id); r2 = await rows(d2.id)
+      const paidFee = r2.find(x => x.kind === 'protocol_fee') || {}
+      ok('at release the payees are paid and the fee lands in BuildChain\'s wallet, each exactly once',
+        dn.status === 'funded' && cents(await bal(gc.address)) === cents(start.gc + 2000) && cents(await bal(sub1.address)) === cents(start.sub1 + 1000) && cents(await bal(feeW.address)) === cents(start.fee + 9) && cents(await bal(loan.address)) === cents(start.loan - 3009),
+        `${dn.status}; fee wallet +${(await bal(feeW.address)) - start.fee}; loan ${(await bal(loan.address)) - start.loan}`)
+      ok('the draw and the loan count what the payees were paid, not the fee', cents(dn.settlement_amount) === 300000 && cents(await drawn(projB.id)) === cents(start.drawn + 3000), `${dn.settlement_amount} / ${(await drawn(projB.id)) - start.drawn}`)
+      const f2 = await feeLine(d2.id)
+      ok('the fee line records the fee as taken, with its ledger transaction',
+        f2.waived === false && cents(f2.fee_amount) === 900 && cents(f2.collected_amount) === 900 && !!f2.collected_at && f2.collected_txn_hash === paidFee.release_txn_hash && paidFee.late === false, JSON.stringify([f2.fee_amount, f2.collected_amount, f2.waived]))
+      const rel2 = told(d2.id, 'escrow_released')
+      ok('Building Block sees the two payees and what they were paid; the fee is not reported as a payee',
+        rel2.length === 1 && rel2[0].payments.length === 2 && cents(rel2[0].released_amount) === 300000 && told(d2.id, 'payment_confirmed').length === 2, rel2[0] && JSON.stringify(rel2[0].payments.map(x => x.sub_name)))
+      for (let i = 0; i < 6 && !toOwner(m0).some(x => /Fee received/.test(x.subject)); i++) await sleep(1000)
+      ok('the owner is emailed that the fee came in', toOwner(m0).filter(x => /^BuildChain: Fee received: \$9\.00 on draw/.test(x.subject)).length === 1, toOwner(m0).map(x => x.subject).join(' | '))
+      const again = await cron()
+      ok('the daily check has nothing to correct and does not report the fee twice', !(again.reconcile.fixed || []).some(x => /fee taken/i.test(x)) && toOwner(m0).filter(x => /Fee received/.test(x.subject)).length === 1, JSON.stringify(again.reconcile))
+
+      // The escrow method: the fee is its own escrow from the lender's wallet.
+      const d3 = await newDraw(projA, [{ sub_name: 'Rig Builders', wallet: gc.address, amount: 1000, bb_pay_app_id: 904 }])
+      const st3 = { fee: await bal(feeW.address), gc: await bal(gc.address), lender: await bal(lender.address) }
+      const s3 = await signDraw(d3.id)
+      const r3 = await rows(d3.id)
+      ok('on an escrow loan the fee is locked from the lender\'s wallet beside the payee\'s money',
+        s3.asked === 2 && r3.length === 2 && cents((r3.find(x => x.kind === 'protocol_fee') || {}).amount) === 300 && cents(await bal(lender.address)) === cents(st3.lender - 1003) && cents(await bal(feeW.address)) === cents(st3.fee),
+        `${s3.asked} requests; lender ${(await bal(lender.address)) - st3.lender}`)
+      await releaseIt(d3)
+      const f3 = await feeLine(d3.id)
+      ok('and is released to BuildChain with the draw', (await drawNow(d3.id)).status === 'funded' && cents(await bal(gc.address)) === cents(st3.gc + 1000) && cents(await bal(feeW.address)) === cents(st3.fee + 3) && cents(f3.collected_amount) === 300,
+        `fee wallet +${(await bal(feeW.address)) - st3.fee}; line ${f3.collected_amount}`)
     }
   } finally {
     await stop()
