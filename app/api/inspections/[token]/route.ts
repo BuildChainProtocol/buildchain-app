@@ -67,6 +67,7 @@ export async function PATCH(
   request: NextRequest,
   { params }: { params: { token: string } }
 ) {
+  const startedAt = Date.now()
   const supabase = getServiceClient()
 
   // Verify token exists and is still pending
@@ -300,7 +301,7 @@ export async function PATCH(
         // is also present and auto-releases escrow if dual-condition is satisfied.
         // On release it sends BB escrow_released (with payments[]) and
         // payment_confirmed itself — the same payload as the lien waiver path.
-        const orchResult = await runOrchestrator(inspection.draw_request_id)
+        const orchResult = await runOrchestrator(inspection.draw_request_id, { deadline: startedAt + 55 * 1000 })
         console.log(
           `[Inspections] Orchestrator result for draw ${inspection.draw_request_id}:`,
           `conditions=${orchResult.conditionsMet}`,

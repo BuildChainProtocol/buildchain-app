@@ -273,7 +273,7 @@ export async function sendLatePaymentConfirmed(opts: {
   const p = opts.payment
   const sent = await sendBuildingBlockWebhook({
     event:           'payment_confirmed',
-    event_id:        stableId('payment_confirmed', opts.bcDrawId, p.bb_pay_app_id ?? p.sub_code ?? p.bc_payment_id ?? p.tx_hash),
+    event_id:        stableId('payment_confirmed', opts.bcDrawId, p.bc_payment_id ?? p.bb_pay_app_id ?? p.sub_code ?? p.tx_hash),
     bc_draw_id:      opts.bcDrawId,
     bb_pay_app_id:   p.bb_pay_app_id,
     sub_code:        p.sub_code,
@@ -333,12 +333,16 @@ export async function sendEscrowReleasedWebhooks(opts: {
     payments,
   })
 
+  // If Building Block did not take the release notice, the payee notices are
+  // not sent after it: they are sent together when it is tried again.
+  if (!released.ok) return false
+
   // payment_confirmed — one event per paid payee for per-sub granularity
   const confirmed = await Promise.allSettled(
     payments.filter(p => p.status === 'paid').map((p, i) =>
       sendBuildingBlockWebhook({
         event:         'payment_confirmed',
-        event_id:      stableId('payment_confirmed', opts.bcDrawId, p.bb_pay_app_id ?? p.sub_code ?? p.bc_payment_id ?? `row-${i}`),
+        event_id:      stableId('payment_confirmed', opts.bcDrawId, p.bc_payment_id ?? p.bb_pay_app_id ?? p.sub_code ?? `row-${i}`),
         bc_draw_id:    opts.bcDrawId,
         bb_pay_app_id: p.bb_pay_app_id,
         sub_code:      p.sub_code,

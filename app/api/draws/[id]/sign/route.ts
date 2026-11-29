@@ -207,7 +207,10 @@ async function openNext(admin: any, draw: any, method: 'token_escrow' | 'two_sig
         })
         if (existing) {
           await admin.from('draw_payments').update({
-            status: 'locked', held_reason: null, updated_at: now(),
+            status: existing.mismatch ? 'held' : 'locked', updated_at: now(),
+            held_reason: existing.mismatch
+              ? `An escrow for this payee is already on the ledger but does not match the payment (${existing.mismatch.slice(0, 160)}). Take it back on the Funding page once its deadline passes; it was not locked again.`
+              : null,
             escrow_owner: existing.escrowOwner, escrow_sequence: existing.escrowSequence, lock_txn_hash: existing.escrowTxnHash,
           }).eq('id', next.id).eq('status', 'awaiting_signature')
           continue

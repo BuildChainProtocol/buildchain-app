@@ -9,7 +9,7 @@ import { getConnectedClient } from '@/lib/xrpl/client'
 import { isTokenMethod, settlementToken } from '@/lib/xrpl/release'
 import {
   buildAddSlots, buildDeposit, buildEscrowCancel, buildRefundPayment, buildVoidTicket, countersignAndSubmit,
-  isDeadTransaction, loanTickets, SlotUsedUp, submitAndConfirm, tokenBalance, usdValue, validatedResult, verifyLenderSigned,
+  isDeadTransaction, loanTickets, SlotUsedUp, withLastLedger, submitWithFreshSequence, tokenBalance, usdValue, validatedResult, verifyLenderSigned,
 } from '@/lib/xrpl/settlement'
 
 // A lender's funding desk: what sits where on the ledger, and the things a
@@ -221,7 +221,7 @@ export async function POST(req: NextRequest) {
         if (kind === 'deposit') {
           const bal = Number(await tokenBalance(client, lender, token) ?? 0)
           if (bal < amount) throw new Error(`Your wallet holds ${dollars(bal)}, less than this deposit`)
-          txjson = buildDeposit({ lender, loanAccount: project.loan_account, token, usd: amount })
+          txjson = await withLastLedger(client, buildDeposit({ lender, loanAccount: project.loan_account, token, usd: amount }))
           instruction = `Deposit ${dollars(amount)} into the loan account for ${project.name}. It can leave only with both your signature and BuildChain's.`
         } else {
           const bal = Number(await tokenBalance(client, project.loan_account, token) ?? 0)
@@ -245,7 +245,7 @@ export async function POST(req: NextRequest) {
           if (when.getTime() > Date.now()) {
             throw new Error(`This escrow can be taken back on or after ${when.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}. The ledger enforces that date.`)
           }
-          txjson = buildEscrowCancel({ lender, sequence: payment.escrow_sequence })
+          txjson = await withLastLedger(client, buildEscrowCancel({ lender, sequence: payment.escrow_sequence }))
           instruction = `Take back the escrow for ${payment.payee_name} on Draw ${number}, ${project.name}: ${dollars(Number(payment.amount))} returns to your wallet.`
         } else {
           if (project.settlement_method !== 'two_signature' || payment.release_ticket == null) throw new Error('That payment has no signed release')
@@ -273,8 +273,11 @@ export async function POST(req: NextRequest) {
     // the same slot in the same moment, step back: the payment keeps it.
     const slot = Number((txjson as any)?.TicketSequence)
     if (Number.isFinite(slot) && slot > 0) {
-      const { count: clash } = await admin.from('draw_payments').select('id', { count: 'exact', head: true })
+      // (A withdrawal is ABOUT the payment that holds this slot: that one is not a clash.)
+      let clashing = admin.from('draw_payments').select('id', { count: 'exact', head: true })
         .eq('project_id', project.id).eq('release_ticket', slot).in('status', HELD_BY_LENDER)
+      if (payment?.id) clashing = clashing.neq('id', payment.id)
+      const { count: clash } = await clashing
       if (clash) {
         await cancelSignRequest(request.uuid)
         await admin.from('settlement_requests').update({ state: 'failed', completed_at: new Date().toISOString(), error: 'Its slot was taken by a payment being signed at the same moment. Nothing moved.' }).eq('id', row.id)
@@ -439,11 +442,10 @@ async function finish(supabase: any, requestId: string, quick = false) {
           if (needed > 0 && !alreadyAdded) {
             if (needed > 50) return close('failed', { error: 'The loan account needs more XRP for new slots than BuildChain tops up automatically. Nothing was changed.' })
             const platform = Wallet.fromSeed(seed)
-            const topUp: any = await client.autofill({
+            await submitWithFreshSequence(client, platform, {
               TransactionType: 'Payment', Account: platform.address, Destination: loanAccount,
               Amount: xrpToDrops(needed.toFixed(6)),
             })
-            await submitAndConfirm(client, platform.sign(topUp).tx_blob)
           }
         }
         hash = (await countersignAndSubmit(client, Wallet.fromSeed(seed), result.hex)).hash
@@ -468,11 +470,16 @@ async function finish(supabase: any, requestId: string, quick = false) {
     if (paymentId && (r.kind === 'withdraw_release' || r.kind === 'escrow_cancel')) {
       // The payment is no longer signed for. Its row stays, marked withdrawn,
       // so the record (and Building Block) still shows this payee as unpaid.
-      await admin.from('draw_payments').update({
+      // Only the signature this request was about. If the payee has since been
+      // signed for again on another slot (this finish came late), that newer
+      // signature stands and is left alone.
+      let mark = admin.from('draw_payments').update({
         status: 'withdrawn', release_ticket: null, updated_at: new Date().toISOString(),
         held_reason: r.kind === 'withdraw_release' ? 'The lender withdrew approval for this payee' : 'The lender took this escrow back after its deadline',
       }).eq('id', paymentId).in('status', ['locked', 'failed', 'releasing', 'pending', 'held'])
-      await admin.from('payment_signatures').delete().eq('payment_id', paymentId)
+      if (r.kind === 'withdraw_release') mark = mark.eq('release_ticket', Number((r.txjson as any)?.TicketSequence))
+      const { data: marked } = await mark.select('id')
+      if (marked?.length) await admin.from('payment_signatures').delete().eq('payment_id', paymentId)
       if (r.draw_request_id) await settleDrawAfterTakeBack(admin, r.draw_request_id, r.kind === 'withdraw_release' ? 'withdrawn' : 'taken_back')
     }
     await admin.from('activity_log').insert({

@@ -163,12 +163,32 @@ export async function submitAndConfirm(client: Client, txBlob: string): Promise<
   throw new Error(`Transaction ${hash} was not validated in time`)
 }
 
+/**
+ * Sign, submit and confirm a transaction that uses the wallet's own sequence
+ * number. If another transaction from the same wallet took that number in
+ * the same moment, this one was refused and can never apply: it is built
+ * again with the next number and sent again. `onSigned` is told each
+ * attempt's hash before it is submitted.
+ */
+export async function submitWithFreshSequence(client: Client, wallet: Wallet, tx: Tx, onSigned?: (hash: string) => Promise<void>): Promise<{ hash: string; meta: Tx; sequence: number }> {
+  for (let attempt = 0; ; attempt++) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const prepared = await client.autofill(tx as any)
+    const signed = wallet.sign(prepared)
+    if (onSigned) await onSigned(signed.hash)
+    try {
+      const done = await submitAndConfirm(client, signed.tx_blob)
+      return { hash: done.hash, meta: done.meta, sequence: Number((prepared as unknown as Tx).Sequence) }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      if (attempt < 4 && /^(tefPAST_SEQ|terPRE_SEQ)/.test(message)) { await new Promise(res => setTimeout(res, 900 + attempt * 600)); continue }
+      throw err
+    }
+  }
+}
+
 async function signSubmit(client: Client, wallet: Wallet, tx: Tx): Promise<{ hash: string; meta: Tx; sequence: number }> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const prepared = await client.autofill(tx as any)
-  const { tx_blob } = wallet.sign(prepared)
-  const done = await submitAndConfirm(client, tx_blob)
-  return { hash: done.hash, meta: done.meta, sequence: Number((prepared as unknown as Tx).Sequence) }
+  return submitWithFreshSequence(client, wallet, tx)
 }
 
 // ── Method A: native token escrow, funded and signed by the lender ───────────
@@ -314,20 +334,17 @@ export async function finishTokenEscrow(client: Client, releaser: Wallet, o: {
       return true
     }
   }
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const prepared = await client.autofill({
-    TransactionType: 'EscrowFinish',
-    Account: releaser.address,
-    Owner: o.owner,
-    OfferSequence: o.sequence,
-    Condition: o.condition.toUpperCase(),
-    Fulfillment: o.fulfillment.toUpperCase(),
-    Memos: memo({ platform: 'BuildChain', event: 'escrow_finish', drid: o.drawRequestId ?? null }),
-  } as any)
-  const signed = releaser.sign(prepared)
-  if (o.onSigned) await o.onSigned(signed.hash)
   try {
-    return { hash: (await submitAndConfirm(client, signed.tx_blob)).hash }
+    const done = await submitWithFreshSequence(client, releaser, {
+      TransactionType: 'EscrowFinish',
+      Account: releaser.address,
+      Owner: o.owner,
+      OfferSequence: o.sequence,
+      Condition: o.condition.toUpperCase(),
+      Fulfillment: o.fulfillment.toUpperCase(),
+      Memos: memo({ platform: 'BuildChain', event: 'escrow_finish', drid: o.drawRequestId ?? null }),
+    }, o.onSigned)
+    return { hash: done.hash }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     if (/tecNO_TARGET|not validated in time|tefPAST_SEQ|tefALREADY/i.test(message)) {
@@ -690,6 +707,16 @@ export function buildVoidTicket(o: { loanAccount: string; ticketSequence: number
  * in a validated ledger ('tesSUCCESS' when it did what it said). Null when it
  * has not been validated in time.
  */
+/**
+ * A transaction the lender's own wallet will submit is given a last ledger
+ * it can enter: about 45 minutes away, longer than a sign request lives. Past
+ * that, a signed transaction that never arrived is provably dead, so nothing
+ * waits on it for ever.
+ */
+export async function withLastLedger(client: Client, tx: Tx, ledgers = 900): Promise<Tx> {
+  return { ...tx, LastLedgerSequence: (await client.getLedgerIndex()) + ledgers }
+}
+
 /**
  * True when a signed transaction can no longer enter the ledger: the
  * validated ledger is past the last one it named, and the ledger itself says

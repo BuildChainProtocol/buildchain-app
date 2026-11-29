@@ -59,7 +59,7 @@ export async function GET(req: NextRequest) {
       const { data: waiting } = await db.from('draw_payments')
         .select('draw_request_id, draw_requests!inner ( request_number, status )')
         .in('status', ['pending', 'awaiting_signature']).lt('updated_at', old(24 * 60))
-        .eq('draw_requests.status', 'approved').limit(40)
+        .in('draw_requests.status', ['approved', 'funded']).limit(40)
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const byDraw = new Map<string, string>()
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -98,7 +98,7 @@ export async function GET(req: NextRequest) {
       }
       checked++
       try {
-        const r = await checkConditions(db, d.id)
+        const r = await checkConditions(db, d.id, { deadline: started + 55 * 1000 })
         if (r.released) fixed.push(`Draw ${d.request_number} was released on a retry`)
         else if (r.inspection.recorded && r.lienWaiver.recorded) problems.push(`Draw ${d.request_number}: both conditions are recorded but it did not release (${r.reason ?? 'no reason given'})`)
         else if (r.inspection.passed && !r.inspection.recorded) problems.push(`Draw ${d.request_number}: the inspection passed but could not be recorded on the ledger`)
@@ -119,7 +119,7 @@ export async function GET(req: NextRequest) {
       if (lines.some((l: { payment_id: string | null }) => l.payment_id == null)) continue
       if (!timeLeft()) { problems.push('Some released draws have no fee line yet and there was no time to write it; they are first tomorrow'); break }
       await recordFeeAccrual(d)
-      const { count } = await db.from('fee_accruals').select('id', { count: 'exact', head: true }).eq('draw_request_id', d.id)
+      const { count } = await db.from('fee_accruals').select('id', { count: 'exact', head: true }).eq('draw_request_id', d.id).is('payment_id', null)
       if (count) fixed.push(`Draw ${d.request_number}: its missing fee line was written`)
       else problems.push(`Draw ${d.request_number} was released but has no fee line, and one could not be written`)
     }
@@ -152,6 +152,13 @@ export async function GET(req: NextRequest) {
         .eq('status', 'released').eq('late', true).is('late_announced_at', null).limit(20)
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const ids = Array.from(new Set([...((late ?? []) as any[]), ...((owed ?? []) as any[])].map(p => p.draw_request_id as string)))
+      // ...and any dollar-token draw closed in the last three days: bring its
+      // totals up to what was actually paid, in case a run that paid a payee
+      // after the close was cut off before counting them.
+      const { data: recent } = await db.from('draw_requests').select('id')
+        .eq('status', 'funded').in('settlement_method', ['token_escrow', 'two_signature']).gt('funded_at', old(3 * 24 * 60)).limit(30)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      for (const d of (recent ?? []) as any[]) if (!ids.includes(d.id)) ids.push(d.id)
       const { releaseLatePayments, reconcileLate } = await import('@/lib/xrpl/late-payment')
       for (const id of ids) {
         if (!timeLeft()) { problems.push('Some payees signed for after their draw was released are still waiting to be paid; they are first in line tomorrow'); break }

@@ -76,8 +76,12 @@ export async function POST(req: NextRequest) {
 
   if (rows.length === 0) return NextResponse.json({ data: [] })
 
-  // Delete existing then re-insert (simple upsert strategy)
-  await supabase.from('draw_line_items').delete().eq('draw_request_id', draw_request_id)
+  // Replace the draw's lines. Signed-in users cannot delete rows (the database
+  // does not allow it), so the old lines were never removed and every save
+  // added a second copy. The caller's right to change this draw is checked
+  // above; the replacement itself is done by the server.
+  const { error: clearErr } = await serviceClient().from('draw_line_items').delete().eq('draw_request_id', draw_request_id)
+  if (clearErr) return NextResponse.json({ error: clearErr.message }, { status: 500 })
   const { data, error } = await supabase.from('draw_line_items').insert(rows).select()
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })

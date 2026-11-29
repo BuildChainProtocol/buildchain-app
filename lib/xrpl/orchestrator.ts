@@ -49,6 +49,7 @@ import { drawFundedEmail } from '@/lib/email/templates'
 // the rest to a fresh run.
 const PAY_BUDGET_MS = 16 * 1000
 const MAX_HOPS = 12
+const WORST_PAYMENT_MS = 42 * 1000
 
 /**
  * For a dollar-token draw, what the ledger actually did, payee by payee: who
@@ -126,7 +127,7 @@ async function continueInNewRun(drawId: string, hop: number): Promise<boolean> {
  * Uses the Supabase service role key because this runs outside the
  * user auth context (triggered by inspector portal or lender action).
  */
-export async function runOrchestrator(drawId: string, opts: { hop?: number } = {}): Promise<OrchestratorResult> {
+export async function runOrchestrator(drawId: string, opts: { hop?: number; /** when the calling run will be stopped (ms since epoch) */ deadline?: number } = {}): Promise<OrchestratorResult> {
   const startedAt = Date.now()
   const hop = opts.hop ?? 0
   const none = { drawId, conditionsMet: false, inspectionCondition: false, lienWaiverCondition: false, escrowFinished: false }
@@ -236,7 +237,8 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number } = {
         for (const p of list) {
           if (p.status === 'released') continue
           if (!['locked', 'failed', 'releasing'].includes(p.status)) continue      // held or withdrawn: not paid
-          if (Date.now() - startedAt > PAY_BUDGET_MS) { outOfTime = true; break }
+          // No payment is started that could not finish before this run is stopped.
+          if (Date.now() - startedAt > PAY_BUDGET_MS || (opts.deadline && Date.now() + WORST_PAYMENT_MS > opts.deadline)) { outOfTime = true; break }
           // Claim the payment, so two runs at once can never both submit it.
           // A claim left behind by a run that died is taken over after 3 minutes.
           let claimed: any[] | null = null
@@ -257,9 +259,17 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number } = {
               method as 'token_escrow' | 'two_signature', lenderWallet, client,
               // Written down before it is submitted, so a lost confirmation can be traced by its hash.
               async (hash) => { await supabase.from('draw_payments').update({ release_txn_hash: hash }).eq('id', p.id).eq('status', 'releasing') })
-            const { error: markErr } = await supabase.from('draw_payments').update({
-              status: 'released', release_txn_hash: done.txnHash, released_at: stamp(), updated_at: stamp(),
-            }).eq('id', p.id).eq('status', 'releasing')
+            // Recorded in one database step that also knows whether the draw
+            // has closed in the meantime (then the amount is added and the
+            // payee marked late there and then). Before that step exists in
+            // the database, the plain update does the first half.
+            let markErr: { message: string } | null = null
+            const rec = await supabase.rpc('record_payment_release', { p_payment_id: p.id, p_txn_hash: done.txnHash })
+            if (rec.error) {
+              markErr = (await supabase.from('draw_payments').update({
+                status: 'released', release_txn_hash: done.txnHash, released_at: stamp(), updated_at: stamp(),
+              }).eq('id', p.id).eq('status', 'releasing')).error
+            }
             // Paid on the ledger but not written down: stop here, so the draw
             // is not closed with this payee shown as unpaid. The next run finds
             // the payment already made and records it.
@@ -312,8 +322,16 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number } = {
             link: '/lender/approvals',
           })
         }
-        throw new Error(`The lender has to sign again for ${needSign.join(', ')}; that release could not be used and was not paid.` +
-          (failures.length ? ` Also failed: ${failures.join('; ')}` : ''))
+        {
+          const { alertOwner } = await import('@/lib/alerts')
+          await alertOwner({
+            title: 'A lender has to sign for a payee again',
+            body: `Draw ${draw.request_number}: the release for ${needSign.join(', ')} could not be used and nothing was paid on it. The lender has been asked to sign again; after a day unsigned that payee goes on hold.` +
+              (failures.length ? ` Also failed: ${failures.join('; ')}` : ''),
+            link: '/admin/draws', details: { draw: drawId },
+          })
+        }
+        throw new WaitingOnLender(`The lender has to sign again for ${needSign.join(', ')}; that release could not be used and was not paid`)
       }
       if (failures.length) {
         // Often the ledger was only slow. One more try in a fresh run, quietly;

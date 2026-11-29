@@ -1,12 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { serviceClient } from '@/lib/supabase/service'
 import { verifyStripeWebhook } from '@/lib/stripe'
+import { onTestNetwork } from '@/lib/network'
+import { alertOwner } from '@/lib/alerts'
 
 // Stripe tells BuildChain when a fee invoice has been paid.
 //
 // Only a request signed with this endpoint's Stripe signing secret is
 // believed. An invoice is marked paid only if Stripe's invoice id is the one
-// BuildChain stored for it when it was sent, and only from "sent".
+// BuildChain stored for it when it was sent, it is still "sent", and the
+// amount Stripe collected is the amount due. Anything else that names one of
+// our invoices is put in front of the owner instead of being dropped.
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 
@@ -20,21 +24,36 @@ export async function POST(req: NextRequest) {
     const bcId = inv.metadata?.bc_invoice_id
     if (inv.id && bcId) {
       const admin = serviceClient()
-      const { data: updated, error } = await admin.from('fee_invoices').update({
-        status: 'paid', paid_at: new Date().toISOString(),
-        payment_reference: `Stripe ${inv.id}${inv.livemode === false ? ' (test mode)' : ''}`,
-      }).eq('id', bcId).eq('stripe_invoice_id', inv.id).eq('status', 'sent').select('id, number')
+      const { data: ours, error: readErr } = await admin.from('fee_invoices')
+        .select('id, number, status, amount_due, stripe_invoice_id').eq('id', bcId).maybeSingle()
       // A database failure is answered with an error so Stripe sends it again.
-      if (error) return NextResponse.json({ error: 'Could not record the payment' }, { status: 500 })
-      if (updated?.length) {
-        try {
-          const { alertOwner } = await import('@/lib/alerts')
-          await alertOwner({
-            title: `Invoice ${updated[0].number} was paid`,
-            body: `Stripe reports invoice ${updated[0].number} paid${inv.livemode === false ? ' (test mode: no real money)' : ''}.`,
-            link: '/admin/fees', details: { stripe_invoice: inv.id },
-          })
-        } catch { /* the record is what matters */ }
+      if (readErr) return NextResponse.json({ error: 'Could not read the invoice' }, { status: 500 })
+      const warn = async (title: string, body: string) => {
+        try { await alertOwner({ title, body, link: '/admin/fees', details: { stripe_invoice: inv.id, invoice: bcId } }) } catch { /* nothing more to do */ }
+      }
+      if (!ours || ours.stripe_invoice_id !== inv.id) {
+        await warn('Stripe reported a payment BuildChain cannot match', 'A Stripe invoice that names a BuildChain invoice was paid, but it is not the one on file for it. Nothing was marked paid. Look at it in Stripe.')
+      } else if (inv.livemode === false && !onTestNetwork()) {
+        await warn(`A test-mode payment was reported for invoice ${ours.number}`, 'Stripe\'s test mode reported this invoice paid. No real money moved, so it was not marked paid.')
+      } else if (Math.round(Number(ours.amount_due) * 100) !== Number(inv.amount_paid)) {
+        await warn(`Invoice ${ours.number}: Stripe collected a different amount`, `Stripe reports ${(Number(inv.amount_paid) / 100).toFixed(2)} paid against ${Number(ours.amount_due).toFixed(2)} due. It was not marked paid. Look at it in Stripe.`)
+      } else if (ours.status !== 'sent') {
+        // A repeat of a notice already handled says "paid" here too: that one is expected and quiet.
+        const { data: same } = await admin.from('fee_invoices').select('payment_reference').eq('id', bcId).single()
+        if (!(ours.status === 'paid' && String(same?.payment_reference ?? '').includes(inv.id))) {
+          await warn(`Invoice ${ours.number} was paid in Stripe but is "${ours.status}" here`, ours.status === 'paid'
+            ? 'It was already marked paid here another way, so it may have been paid twice (once by transfer, once online). Check and refund one if so.'
+            : 'It is not waiting for payment here, so the payment may need to be refunded in Stripe.')
+        }
+      } else {
+        const { data: updated, error } = await admin.from('fee_invoices').update({
+          status: 'paid', paid_at: new Date().toISOString(),
+          payment_reference: `Stripe ${inv.id}${inv.livemode === false ? ' (test mode)' : ''}`,
+        }).eq('id', bcId).eq('stripe_invoice_id', inv.id).eq('status', 'sent').select('id')
+        if (error) return NextResponse.json({ error: 'Could not record the payment' }, { status: 500 })
+        if (updated?.length) {
+          await warn(`Invoice ${ours.number} was paid`, `Stripe reports invoice ${ours.number} paid${inv.livemode === false ? ' (test mode: no real money)' : ''}.`)
+        }
       }
     }
   }

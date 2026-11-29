@@ -55,7 +55,15 @@ export async function recordFeeAccrual(draw: {
     const terms = (project as any)?.lenders
     // The Terms promise no fee applies until the lender has agreed to it.
     const agreed = terms?.fee_terms_version === FEE_TERMS_VERSION && !!terms?.fee_terms_accepted_at
-    const released = late ? Number(late.amount) : Number(draw.settlement_amount ?? draw.net_amount ?? draw.amount)
+    // The draw's own line covers what its release paid. A payee paid later has
+    // their own line, so their amount is never counted here a second time.
+    let released = late ? Number(late.amount) : Number(draw.settlement_amount ?? draw.net_amount ?? draw.amount)
+    if (!late && (draw.settlement_method === 'token_escrow' || draw.settlement_method === 'two_signature')) {
+      const { data: pays, error: paysErr } = await supabase.from('draw_payments').select('amount, late').eq('draw_request_id', draw.id).eq('status', 'released')
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const first = ((pays ?? []) as any[]).filter(p => !p.late)
+      if (!paysErr && first.length) released = Math.round(first.reduce((t, p) => t + Number(p.amount), 0) * 100) / 100
+    }
     const testnet = isTestnet()
     const active = process.env.PROTOCOL_FEES_ACTIVE === 'true'
     // "The first draw is free": the first real (mainnet) draw released for a

@@ -111,6 +111,16 @@ export async function PATCH(req: NextRequest, { params }: { params: { id: string
     if (inv.status !== 'sent') return NextResponse.json({ error: 'Only an invoice that has been sent can be marked paid' }, { status: 409 })
     const reference = typeof body?.payment_reference === 'string' ? body.payment_reference.trim().slice(0, 200) : ''
     if (!reference) return NextResponse.json({ error: 'Enter the payment reference (bank transfer or Stripe id)' }, { status: 400 })
+    // Paid another way: its copy in Stripe is closed first, so the lender's
+    // "pay online" link can no longer take the money a second time. If it
+    // has already been paid there, Stripe says so and this stops.
+    if (inv.stripe_invoice_id) {
+      if (!isStripeConfigured()) {
+        return NextResponse.json({ error: 'This invoice is open in Stripe, and Stripe is not set up on this site right now. Void it in Stripe first, so it cannot be paid twice, then mark it paid here.' }, { status: 409 })
+      }
+      try { await voidStripeInvoice(inv.stripe_invoice_id) }
+      catch (err) { return NextResponse.json({ error: `Not marked paid. ${err instanceof Error ? err.message.slice(0, 200) : 'Stripe did not answer'}` }, { status: 409 }) }
+    }
     const { error } = await admin.from('fee_invoices').update({
       status: 'paid', paid_at: new Date().toISOString(), payment_reference: reference,
     }).eq('id', inv.id).eq('status', 'sent')
@@ -127,6 +137,9 @@ export async function PATCH(req: NextRequest, { params }: { params: { id: string
     }
     // Its copy in Stripe goes first: if the lender has already paid there, it
     // cannot be voided here either.
+    if (inv.stripe_invoice_id && !isStripeConfigured()) {
+      return NextResponse.json({ error: 'This invoice is open in Stripe, and Stripe is not set up on this site right now. Void it in Stripe first, then void it here.' }, { status: 409 })
+    }
     if (inv.stripe_invoice_id && isStripeConfigured()) {
       try { await voidStripeInvoice(inv.stripe_invoice_id) }
       catch (err) { return NextResponse.json({ error: `Not voided. ${err instanceof Error ? err.message.slice(0, 200) : 'Stripe did not answer'}` }, { status: 409 }) }

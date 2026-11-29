@@ -1,6 +1,6 @@
 import { createHash, createHmac } from 'crypto'
 import { Wallet, xrpToDrops } from 'xrpl'
-import type { EscrowCreate, EscrowFinish } from 'xrpl'
+import type { Client, EscrowCreate, EscrowFinish } from 'xrpl'
 import { getConnectedClient } from './client'
 import { nftUriHex, networkLabel } from './nft-uri'
 
@@ -88,6 +88,42 @@ function getDestinationAddress(): string {
 }
 
 /**
+ * Sign and submit a transaction from BuildChain's own wallet, and wait for it
+ * to be validated.
+ *
+ * BuildChain's wallet does several things (record an inspection, record a
+ * lien waiver, create or finish a pilot escrow), and two of them can start in
+ * the same second. Each transaction takes the wallet's next sequence number,
+ * so the second one to arrive is refused ("sequence already used"). It was
+ * never applied and never can be, so it is simply built again with the next
+ * number and sent again.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function submitFresh(client: Client, wallet: Wallet, txTemplate: any): Promise<{ prepared: any; hash: string; result: { result: { meta: Record<string, unknown> } } }> {
+  const pause = (ms: number) => new Promise(res => setTimeout(res, ms))
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const prepared = await client.autofill(txTemplate)
+    const { tx_blob, hash } = wallet.sign(prepared)
+    const sub = await client.request({ command: 'submit', tx_blob })
+    const r = sub.result as unknown as { engine_result: string; engine_result_message?: string }
+    if (r.engine_result === 'tefPAST_SEQ' || r.engine_result === 'terPRE_SEQ') { await pause(900 + attempt * 600); continue }
+    if (!(r.engine_result === 'tesSUCCESS' || r.engine_result === 'terQUEUED' || r.engine_result.startsWith('tec'))) {
+      throw new Error(`${r.engine_result}: ${r.engine_result_message ?? 'transaction was not accepted'}`)
+    }
+    for (let i = 0; i < 20; i++) {
+      await pause(1500)
+      try {
+        const tx = await client.request({ command: 'tx', transaction: hash })
+        const t = tx.result as unknown as { validated?: boolean; meta?: Record<string, unknown> }
+        if (t.validated) return { prepared, hash, result: { result: { meta: t.meta ?? {} } } }
+      } catch { /* not in a validated ledger yet */ }
+    }
+    throw new Error(`Transaction ${hash} was not validated in time`)
+  }
+  throw new Error('BuildChain\'s ledger wallet was busy; try again in a moment')
+}
+
+/**
  * Creates the XRPL escrow for an approved draw (test network only).
  *
  * The escrow locks 1 test XRP as a stand-in for the draw; the dollar amount
@@ -161,11 +197,8 @@ export async function createDrawEscrow({
       }],
     }
 
-    const prepared = await client.autofill(txTemplate)
+    const { prepared, hash, result } = await submitFresh(client, wallet, txTemplate)
     const escrowSequence = prepared.Sequence as number
-
-    const { tx_blob, hash } = wallet.sign(prepared)
-    const result = await client.submitAndWait(tx_blob)
 
     const txResult = (result.result.meta as Record<string, unknown>)?.TransactionResult
     if (txResult !== 'tesSUCCESS') {
@@ -260,9 +293,7 @@ export async function finishDrawEscrow({
       }],
     }
 
-    const prepared = await client.autofill(txTemplate)
-    const { tx_blob, hash } = wallet.sign(prepared)
-    const result = await client.submitAndWait(tx_blob)
+    const { hash, result } = await submitFresh(client, wallet, txTemplate)
 
     const txResult = (result.result.meta as Record<string, unknown>)?.TransactionResult
     if (txResult !== 'tesSUCCESS') {
@@ -357,9 +388,7 @@ export async function mintLienWaiverNFT({
       }],
     }
 
-    const prepared = await client.autofill(txTemplate)
-    const { tx_blob, hash } = wallet.sign(prepared)
-    const result = await client.submitAndWait(tx_blob)
+    const { hash, result } = await submitFresh(client, wallet, txTemplate)
 
     const meta = result.result.meta as Record<string, unknown>
     if (meta?.TransactionResult !== 'tesSUCCESS') {
@@ -435,9 +464,7 @@ export async function mintInspectorCredentialNFT({
       }],
     }
 
-    const prepared = await client.autofill(txTemplate)
-    const { tx_blob, hash } = wallet.sign(prepared)
-    const result = await client.submitAndWait(tx_blob)
+    const { hash, result } = await submitFresh(client, wallet, txTemplate)
 
     const meta = result.result.meta as Record<string, unknown>
     if (meta?.TransactionResult !== 'tesSUCCESS') {
@@ -497,9 +524,7 @@ export async function mintDrawNFT({
       NFTokenTaxon: 1,    // BuildChain platform taxon
     }
 
-    const prepared = await client.autofill(txTemplate)
-    const { tx_blob, hash } = wallet.sign(prepared)
-    const result = await client.submitAndWait(tx_blob)
+    const { hash, result } = await submitFresh(client, wallet, txTemplate)
 
     const meta = result.result.meta as Record<string, unknown>
     const txResult = meta?.TransactionResult

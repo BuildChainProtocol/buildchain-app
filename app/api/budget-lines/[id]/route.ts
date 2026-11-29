@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { serviceClient } from '@/lib/supabase/service'
 
 // PUT /api/budget-lines/[id]
 export async function PUT(req: NextRequest, { params }: { params: { id: string } }) {
@@ -22,12 +23,31 @@ export async function PUT(req: NextRequest, { params }: { params: { id: string }
 }
 
 // DELETE /api/budget-lines/[id]
+// Signed-in users cannot delete rows directly (the database does not allow
+// it), so this used to fail for everyone. The caller must be an admin or the
+// project's own builder, the people who manage a schedule of values; the
+// delete itself is then done by the server.
 export async function DELETE(_req: NextRequest, { params }: { params: { id: string } }) {
   const supabase = createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 
-  const { error } = await supabase.from('budget_line_items').delete().eq('id', params.id)
+  const { data: profile } = await supabase.from('profiles').select('role').eq('id', user.id).single()
+  // Row-level security lets the caller read the line only if the project is theirs.
+  const { data: line } = await supabase.from('budget_line_items')
+    .select('id, projects ( borrowers ( profile_id ) )').eq('id', params.id).maybeSingle()
+  if (!line) return NextResponse.json({ error: 'Line not found' }, { status: 404 })
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const builder = (line as any).projects?.borrowers?.profile_id
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  if ((profile as any)?.role !== 'admin' && builder !== user.id) {
+    return NextResponse.json({ error: 'Only the project\'s builder or an admin can remove a line' }, { status: 403 })
+  }
+
+  const admin = serviceClient()
+  const { count: used } = await admin.from('draw_line_items').select('id', { count: 'exact', head: true }).eq('budget_line_item_id', params.id)
+  if (used) return NextResponse.json({ error: 'This line has been billed on a draw, so it cannot be removed' }, { status: 409 })
+  const { error } = await admin.from('budget_line_items').delete().eq('id', params.id)
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
   return NextResponse.json({ ok: true })
 }

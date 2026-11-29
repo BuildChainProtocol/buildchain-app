@@ -22,7 +22,7 @@ import { getConnectedClient } from './client'
 import { escrowConditionFor, finishDrawEscrow, isTestnet } from './escrow'
 import {
   buildLenderEscrowCreate, buildReleasePayment, countersignAndSubmit, findEscrowByCondition, finishTokenEscrow,
-  issuerAllowsEscrow, ledgerErrorCode, loanTickets, SlotUsedUp, tokenAmount, tokenBalance, usdValue, verifyLenderEscrow,
+  issuerAllowsEscrow, ledgerErrorCode, loanTickets, SlotUsedUp, withLastLedger, tokenAmount, tokenBalance, usdValue, verifyLenderEscrow,
   verifyLenderSignedRelease, verifyLoanAccount,
 } from './settlement'
 import type { TokenSpec } from './settlement'
@@ -148,11 +148,11 @@ export async function prepareLenderSigning(o: {
       const cancelAfter = cancelAfterDate()
       return {
         method: 'token_escrow', multisign: false, releaseTicket: null, cancelAfter: cancelAfter.toISOString(),
-        txjson: buildLenderEscrowCreate({
+        txjson: await withLastLedger(client, buildLenderEscrowCreate({
           lender: o.lenderWallet, payee: o.payee, token, usd: o.amountUsd,
           condition: paymentCondition(o.drawRequestId, o.paymentId).condition,
           cancelAfter, drawRequestId: o.drawRequestId,
-        }),
+        })),
       }
     }
 
@@ -295,7 +295,7 @@ export async function findExistingEscrow(o: {
   amountUsd: number
   lenderWallet: string
   payee: string
-}): Promise<SigningProof | null> {
+}): Promise<(SigningProof & { mismatch?: string }) | null> {
   const token = settlementToken()
   const want = paymentCondition(o.drawRequestId, o.paymentId).condition.toUpperCase()
   return withClient(async (client) => {
@@ -306,8 +306,14 @@ export async function findExistingEscrow(o: {
       owner: o.lenderWallet, sequence: found.sequence, payee: o.payee, token, usd: o.amountUsd, condition: want,
       minCancelAfter: new Date(Date.now() + 60 * 60 * 1000),
     })
-    if (problems.length) return null
-    return { escrowOwner: o.lenderWallet, escrowSequence: found.sequence, escrowTxnHash: found.hash }
+    // An escrow under this payee's condition that is not what it should be
+    // (a different amount, or about to reach its deadline) still holds the
+    // lender's money: it is reported, so the payee is held and the escrow
+    // stays on record, never quietly locked a second time.
+    return {
+      escrowOwner: o.lenderWallet, escrowSequence: found.sequence, escrowTxnHash: found.hash,
+      ...(problems.length ? { mismatch: problems.join('; ') } : {}),
+    }
   })
 }
 

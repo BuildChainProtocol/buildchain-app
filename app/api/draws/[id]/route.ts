@@ -80,6 +80,7 @@ export async function GET(request: NextRequest, { params }: { params: { id: stri
 const SETTABLE_STATUSES = new Set(['approved', 'held', 'declined', 'funded', 'submitted'])
 
 export async function PATCH(request: NextRequest, { params }: { params: { id: string } }) {
+  const startedAt = Date.now()
   const supabase = createClient()
 
   // Only these fields are ever read from the request. Nothing else the caller
@@ -179,8 +180,9 @@ export async function PATCH(request: NextRequest, { params }: { params: { id: st
     }
     // A request still open on the lender's phone must be withdrawn before the
     // payment list goes: signed afterwards, it would lock money with no record.
-    const { data: openPays } = await admin.from('draw_payments')
-      .select('id, payment_signatures ( payload )').eq('draw_request_id', params.id).eq('status', 'awaiting_signature')
+    const { data: unsignedPays } = await admin.from('draw_payments')
+      .select('id, status, payment_signatures ( payload )').eq('draw_request_id', params.id).in('status', ['pending', 'held', 'awaiting_signature', 'withdrawn'])
+    const openPays = ((unsignedPays ?? []) as any[]).filter(p => p.status === 'awaiting_signature')
     if ((openPays ?? []).length) {
       const { cancelSignRequest } = await import('@/lib/xaman')
       for (const p of (openPays ?? []) as any[]) {
@@ -195,7 +197,9 @@ export async function PATCH(request: NextRequest, { params }: { params: { id: st
     }
     // Only payees nobody has signed for. A signature confirmed in the last
     // moment keeps its record.
-    await admin.from('draw_payments').delete().eq('draw_request_id', params.id).in('status', ['pending', 'held', 'awaiting_signature', 'withdrawn'])
+    // Exactly the rows looked at above: a request opened a moment later keeps its record.
+    const lookedAt = ((unsignedPays ?? []) as any[]).map(p => p.id)
+    if (lookedAt.length) await admin.from('draw_payments').delete().in('id', lookedAt).in('status', ['pending', 'held', 'awaiting_signature', 'withdrawn'])
     const { count: lateSigned } = await admin.from('draw_payments')
       .select('id', { count: 'exact', head: true }).eq('draw_request_id', params.id)
     if (lateSigned) {
@@ -622,7 +626,7 @@ export async function PATCH(request: NextRequest, { params }: { params: { id: st
         // Run Verification Orchestrator — checks if inspector credential NFT
         // is also present and auto-releases escrow if dual-condition is satisfied.
         // On release it sends BB escrow_released + payment_confirmed itself.
-        const orchResult = await runOrchestrator(params.id)
+        const orchResult = await runOrchestrator(params.id, { deadline: startedAt + 55 * 1000 })
         console.log(
           `[Draws] Orchestrator result for draw ${params.id}:`,
           `conditions=${orchResult.conditionsMet}`,
