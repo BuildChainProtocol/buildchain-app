@@ -243,78 +243,21 @@ export async function PATCH(
     // Non-fatal: any failure is logged but does not fail the inspection submission
     waitUntil((async () => {
       try {
-        const { isXrplConfigured, mintInspectorCredentialNFT } = await import('@/lib/xrpl/escrow')
-        const { runOrchestrator } = await import('@/lib/xrpl/orchestrator')
-
-        let credentialNftId: string | null = null
-        let credentialNftHash: string | null = null
-
-        // Step 1: Fetch draw + project context for NFT metadata
-        const { data: drawData } = await supabase
-          .from('draw_requests')
-          .select('request_number, amount, phase, purpose, project_id, projects(name)')
-          .eq('id', inspection.draw_request_id)
-          .single()
-
-        if (isXrplConfigured() && drawData) {
-          // Step 2: Mint Inspector Credential NFT (XLS-20, taxon 3)
-          const nft = await mintInspectorCredentialNFT({
-            drawRequestId: inspection.draw_request_id,
-            inspectionId: inspection.id,
-            passedAt: updated.submitted_at ?? new Date().toISOString(),
-          })
-
-          credentialNftId   = nft.nftTokenId
-          credentialNftHash = nft.txnHash
-          console.log(`[Inspections] Credential NFT minted — ID ${nft.nftTokenId} hash ${nft.txnHash}`)
-
-          // Step 3: Store NFT fields on inspection record
-          await supabase
-            .from('inspections')
-            .update({
-              credential_nft_id:        credentialNftId,
-              credential_nft_hash:      credentialNftHash,
-              credential_nft_minted_at: new Date().toISOString(),
-            })
-            .eq('id', inspection.id)
-
-          // BB webhook: inspector NFT minted
-          try {
-            const { sendBuildingBlockWebhook } = await import('@/lib/webhooks/building-block')
-            await sendBuildingBlockWebhook({
-              event: 'inspector_nft_minted',
-              bc_draw_id: inspection.draw_request_id,
-              nft_token_id: credentialNftId,
-              nft_txn_hash: credentialNftHash,
-              minted_at:    new Date().toISOString(),
-              inspector_name: updated.inspector_name,
-              taxon:        3,
-            })
-          } catch (webhookErr) {
-            console.warn('[BB webhook] inspector_nft_minted dispatch failed:', webhookErr)
-          }
-        } else if (!isXrplConfigured()) {
-          console.log('[Inspections] XRPL not configured — skipping credential NFT mint')
-        }
-
-        // Step 4: Run Verification Orchestrator — checks if lien waiver NFT
-        // is also present and auto-releases escrow if dual-condition is satisfied.
-        // On release it sends BB escrow_released (with payments[]) and
-        // payment_confirmed itself — the same payload as the lien waiver path.
-        const orchResult = await runOrchestrator(inspection.draw_request_id, { deadline: startedAt + 55 * 1000 })
-        console.log(
-          `[Inspections] Orchestrator result for draw ${inspection.draw_request_id}:`,
-          `conditions=${orchResult.conditionsMet}`,
-          orchResult.escrowFinished ? `auto-funded! hash=${orchResult.finishHash}` : orchResult.reason
-        )
+        // Records the credential (once), and releases the draw if the lender's
+        // lien-waiver confirmation is already recorded too.
+        const { checkConditions } = await import('@/lib/xrpl/conditions')
+        const r = await checkConditions(supabase, inspection.draw_request_id, { deadline: startedAt + 55 * 1000 })
+        console.log(`[Inspections] After the pass on draw ${inspection.draw_request_id}: recorded=${r.inspection.recorded} released=${r.released}${r.reason ? ` (${r.reason})` : ''}`)
       } catch (err) {
-        console.warn(
-          '[Inspections] NFT/Orchestrator non-fatal error:',
-          err instanceof Error ? err.message : err
-        )
+        console.warn('[Inspections] Credential record / release check failed (non-fatal):', err instanceof Error ? err.message : err)
       }
     })())
   }
 
   return NextResponse.json({ data: updated })
 }
+
+// Never keep a copy of a database, ledger, email or webhook answer. Without
+// this, Next.js stores the answers of calls made in a GET handler that reads
+// no cookie for a year, and the next run acts on the stale copy.
+export const fetchCache = 'force-no-store'

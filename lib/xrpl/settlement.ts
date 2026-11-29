@@ -181,7 +181,9 @@ export async function submitWithFreshSequence(client: Client, wallet: Wallet, tx
       return { hash: done.hash, meta: done.meta, sequence: Number((prepared as unknown as Tx).Sequence) }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      if (attempt < 4 && /^(tefPAST_SEQ|terPRE_SEQ)/.test(message)) { await new Promise(res => setTimeout(res, 900 + attempt * 600)); continue }
+      // (Only "sequence already used": a transaction held for a missing earlier
+      // one may still apply, and must not be sent a second time.)
+      if (attempt < 4 && /^tefPAST_SEQ/.test(message)) { await new Promise(res => setTimeout(res, 900 + attempt * 600)); continue }
       throw err
     }
   }

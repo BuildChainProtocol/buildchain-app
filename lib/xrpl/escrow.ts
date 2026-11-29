@@ -2,6 +2,7 @@ import { createHash, createHmac } from 'crypto'
 import { Wallet, xrpToDrops } from 'xrpl'
 import type { Client, EscrowCreate, EscrowFinish } from 'xrpl'
 import { getConnectedClient } from './client'
+import { findEscrowFinish, ledgerErrorCode } from './settlement'
 import { nftUriHex, networkLabel } from './nft-uri'
 
 // ── Settlement currency ───────────────────────────────────────────────────────
@@ -88,35 +89,51 @@ function getDestinationAddress(): string {
 }
 
 /**
- * Sign and submit a transaction from BuildChain's own wallet, and wait for it
- * to be validated.
+ * Sign and submit a transaction from BuildChain's own wallet, and wait for a
+ * definite answer.
  *
- * BuildChain's wallet does several things (record an inspection, record a
- * lien waiver, create or finish a pilot escrow), and two of them can start in
- * the same second. Each transaction takes the wallet's next sequence number,
- * so the second one to arrive is refused ("sequence already used"). It was
- * never applied and never can be, so it is simply built again with the next
- * number and sent again.
+ * Two things can go wrong between "sent" and "known":
+ *
+ *  - BuildChain's wallet does several things (record an inspection, record a
+ *    lien waiver, create or finish a pilot escrow), and two can start in the
+ *    same second. The second to arrive is refused ("sequence already used").
+ *    It was never applied and never can be, so it is built again with the
+ *    next number and sent again.
+ *
+ *  - The answer can be slow. The transaction is given a short life (it can
+ *    enter the ledger only within the next few ledgers) and this waits until
+ *    it is validated or that life is over. Past that point the ledger's
+ *    "no such transaction" is final, so the caller can safely try again
+ *    without ever doing the thing twice.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function submitFresh(client: Client, wallet: Wallet, txTemplate: any): Promise<{ prepared: any; hash: string; result: { result: { meta: Record<string, unknown> } } }> {
   const pause = (ms: number) => new Promise(res => setTimeout(res, ms))
   for (let attempt = 0; attempt < 5; attempt++) {
     const prepared = await client.autofill(txTemplate)
+    prepared.LastLedgerSequence = (await client.getLedgerIndex()) + 8
     const { tx_blob, hash } = wallet.sign(prepared)
     const sub = await client.request({ command: 'submit', tx_blob })
     const r = sub.result as unknown as { engine_result: string; engine_result_message?: string }
-    if (r.engine_result === 'tefPAST_SEQ' || r.engine_result === 'terPRE_SEQ') { await pause(900 + attempt * 600); continue }
+    if (r.engine_result === 'tefPAST_SEQ') { await pause(900 + attempt * 600); continue }
     if (!(r.engine_result === 'tesSUCCESS' || r.engine_result === 'terQUEUED' || r.engine_result.startsWith('tec'))) {
       throw new Error(`${r.engine_result}: ${r.engine_result_message ?? 'transaction was not accepted'}`)
     }
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 40; i++) {
       await pause(1500)
+      let pastItsLife = false
       try {
         const tx = await client.request({ command: 'tx', transaction: hash })
         const t = tx.result as unknown as { validated?: boolean; meta?: Record<string, unknown> }
         if (t.validated) return { prepared, hash, result: { result: { meta: t.meta ?? {} } } }
-      } catch { /* not in a validated ledger yet */ }
+      } catch (err) {
+        // Only the ledger's own "no such transaction" counts, and only once
+        // the transaction can no longer be included.
+        if (ledgerErrorCode(err) === 'txnNotFound') {
+          try { pastItsLife = (await client.getLedgerIndex()) > Number(prepared.LastLedgerSequence) + 2 } catch { /* ask again */ }
+        }
+      }
+      if (pastItsLife) throw new Error(`Transaction ${hash} expired without entering the ledger; nothing happened`)
     }
     throw new Error(`Transaction ${hash} was not validated in time`)
   }
@@ -263,8 +280,15 @@ export async function finishDrawEscrow({
       const node = entry.result.node as unknown as Record<string, unknown> | undefined
       ledgerCondition = typeof node?.Condition === 'string' ? node.Condition.toUpperCase() : null
     } catch (lookupErr) {
-      const msg = lookupErr instanceof Error ? lookupErr.message : String(lookupErr)
-      throw new Error(`Escrow ${escrowSequence} was not found on the ledger (${msg.slice(0, 120)})`)
+      // Only the ledger saying "no such escrow" means it is gone; anything
+      // else (a dropped connection) says nothing and is simply an error.
+      if (ledgerErrorCode(lookupErr) !== 'entryNotFound') throw lookupErr
+      // Gone. If an earlier attempt released it (its confirmation was lost,
+      // or the run was cut off before recording it), that release is found
+      // in the wallet's history and reported: released once, recorded once.
+      const earlier = await findEscrowFinish(client, wallet.address, escrowSequence)
+      if (earlier) return { txnHash: earlier }
+      throw new Error(`Escrow ${escrowSequence} is no longer on the ledger and no release of it was found`)
     }
 
     let conditionFields: { Condition?: string; Fulfillment?: string } = {}

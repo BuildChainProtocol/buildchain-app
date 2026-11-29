@@ -55,6 +55,27 @@ export async function GET(request: NextRequest, { params }: { params: { id: stri
   const { onTestNetwork } = await import('@/lib/network')
   const { data: pays } = await supabase.from('draw_payments').select('*').eq('draw_request_id', params.id).order('seq')
   const testnet = onTestNetwork()
+  // A pilot draw has no per-payee payments of its own: its single test escrow
+  // stands for the whole draw. Once it is released, this read gives the same
+  // payee rows and the same released amount the release notice gave, built
+  // the same way, so a missed notice and this read can never disagree.
+  if (!isTokenMethod(data.settlement_method)) {
+    let pilotRows: unknown[] = []
+    if (data.status === 'funded') {
+      const { data: lineItems } = await supabase.from('draw_line_items')
+        .select('bb_pay_app_id, sub_code, current_payment_due').eq('draw_request_id', params.id)
+      const { buildPaymentsRows } = await import('@/lib/webhooks/building-block')
+      pilotRows = buildPaymentsRows(data.payees ?? null, lineItems ?? [], { escrowFinishHash: data.escrow_finish_hash ?? null, ledgerIndex: null })
+    }
+    return NextResponse.json({
+      ...data,
+      network: testnet ? 'testnet' : 'mainnet',
+      funds_moved: false,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      released_amount: Math.round((pilotRows as any[]).filter(p => p.status === 'paid').reduce((t, p) => t + Number(p.amount), 0) * 100) / 100,
+      payments: pilotRows,
+    })
+  }
   return NextResponse.json({
     ...data,
     network: testnet ? 'testnet' : 'mainnet',
@@ -147,6 +168,9 @@ export async function PATCH(request: NextRequest, { params }: { params: { id: st
   if (body.status === 'approved' && draw.status === 'approved') {
     return NextResponse.json({ data: draw })
   }
+  if (body.status === 'approved' && !['submitted', 'pending', 'held'].includes(draw.status)) {
+    return NextResponse.json({ error: `This draw is ${draw.status}; only a draw awaiting review can be approved` }, { status: 409 })
+  }
   if (body.status === 'submitted' && draw.status !== 'held') {
     return NextResponse.json({ error: 'Only a draw that is on hold can be returned to review' }, { status: 409 })
   }
@@ -197,9 +221,13 @@ export async function PATCH(request: NextRequest, { params }: { params: { id: st
     }
     // Only payees nobody has signed for. A signature confirmed in the last
     // moment keeps its record.
-    // Exactly the rows looked at above: a request opened a moment later keeps its record.
-    const lookedAt = ((unsignedPays ?? []) as any[]).map(p => p.id)
-    if (lookedAt.length) await admin.from('draw_payments').delete().in('id', lookedAt).in('status', ['pending', 'held', 'awaiting_signature', 'withdrawn'])
+    // Exactly the rows looked at above, each only if it is still in the state
+    // it was in then: a payee whose sign request was opened a moment later
+    // (and was therefore not withdrawn above) keeps its record.
+    const idle = ((unsignedPays ?? []) as any[]).filter(p => p.status !== 'awaiting_signature').map(p => p.id)
+    const withdrawnNow = ((openPays ?? []) as any[]).map(p => p.id)
+    if (idle.length) await admin.from('draw_payments').delete().in('id', idle).in('status', ['pending', 'held', 'withdrawn'])
+    if (withdrawnNow.length) await admin.from('draw_payments').delete().in('id', withdrawnNow).eq('status', 'awaiting_signature')
     const { count: lateSigned } = await admin.from('draw_payments')
       .select('id', { count: 'exact', head: true }).eq('draw_request_id', params.id)
     if (lateSigned) {
@@ -215,7 +243,9 @@ export async function PATCH(request: NextRequest, { params }: { params: { id: st
     ...((body.status === 'declined' || body.status === 'held') && (draw as any).settlement_state === 'awaiting_lender_signature'
       ? { settlement_state: null, release_ticket: null } : {}),
     ...(body.status ? { status: body.status } : {}),
-    ...(body.lien_waiver ? { lien_waiver: true } : {}),
+    // lien_waiver is also set by the contractor's side; the lender's own
+    // confirmation is what the release condition reads.
+    ...(body.lien_waiver ? { lien_waiver: true, lien_waiver_confirmed_at: (draw as any).lien_waiver_confirmed_at ?? new Date().toISOString() } : {}),
     ...(body.status === 'declined' && body.decline_reason ? { decline_reason: body.decline_reason } : {}),
     reviewed_at: new Date().toISOString(),
   }
@@ -255,7 +285,7 @@ export async function PATCH(request: NextRequest, { params }: { params: { id: st
         const borrowerXrpAddress = gcWallet ?? ((draw.projects as any)?.borrowers?.xrp_address ?? undefined)
         const escrow = await createDrawEscrow({
           destinationAddress: borrowerXrpAddress,
-          drawAmountUsd: draw.amount,
+          drawAmountUsd: draw.net_amount ?? draw.amount,
           drawRequestId: params.id,
           projectId: draw.project_id,
         })
@@ -306,6 +336,14 @@ export async function PATCH(request: NextRequest, { params }: { params: { id: st
       )
     }
 
+    // Releasing by hand is still a release: both conditions must be recorded.
+    {
+      const { data: passed } = await admin.from('inspections').select('id')
+        .eq('draw_request_id', params.id).eq('status', 'passed').not('credential_nft_id', 'is', null).limit(1)
+      if (!passed?.length || !draw.lien_waiver_nft_id) {
+        return NextResponse.json({ error: 'A draw is released only once the inspection and the lien-waiver confirmation are both recorded' }, { status: 409 })
+      }
+    }
     // The pilot stands in for a payment with 1 test XRP. Off the test network
     // that would record a real draw as paid when no money moved.
     {
@@ -358,7 +396,8 @@ export async function PATCH(request: NextRequest, { params }: { params: { id: st
     // email, notices, Building Block).
     const { data: won, error: fundErr } = await admin.rpc('mark_draw_funded', {
       p_draw_id: params.id,
-      p_amount: draw.amount,
+      // What the draw pays out: its net. Retainage held back is not drawn.
+      p_amount: draw.net_amount ?? draw.amount,
       p_changes: {
         funded_at: updates.funded_at, reviewed_at: updates.reviewed_at,
         ...(updates.escrow_finish_hash ? { escrow_finish_hash: updates.escrow_finish_hash } : {}),
@@ -561,85 +600,40 @@ export async function PATCH(request: NextRequest, { params }: { params: { id: st
     console.warn('[Email] draw status email/notification skipped:', emailErr instanceof Error ? emailErr.message : emailErr)
   }
 
-  // ── Lien Waiver NFT + Verification Orchestrator (Patent §IV + §V) ────────────
-  // When the lender confirms a lien waiver (lien_waiver=true), mint the XLS-20
-  // Lien Waiver NFT and run the orchestrator to check dual-condition release.
-  //
-  // Runs after the response under waitUntil, so it doesn't block the PATCH
-  // and Vercel keeps the function alive until the chain finishes (an
-  // un-awaited promise can be frozen once the response is sent).
-  // The inspector confirmation path is handled in app/api/inspections/[token]/route.ts.
+  // ── Approved after a condition was already met ───────────────────────────────
+  // (An inspection can pass, and the lender can confirm waivers, before the
+  // approval.) Nothing else would look at the draw again, so a fresh run does:
+  // it records anything not yet on the ledger and releases if both are there.
+  if (body.status === 'approved' && ((draw as any).inspection_done || (draw as any).lien_waiver_confirmed_at)) {
+    waitUntil((async () => {
+      try { const { continueInNewRun } = await import('@/lib/xrpl/orchestrator'); await continueInNewRun(params.id, 0) }
+      catch (err) { console.warn('[Draws] follow-on check after approval could not be started:', err instanceof Error ? err.message : err) }
+    })())
+  }
+
+  // ── The lender confirmed the lien waivers ────────────────────────────────────
+  // The confirmation is on the draw (lien_waiver_confirmed_at, written above).
+  // Recording it on the ledger, re-doing an inspection record that failed to
+  // write, and releasing the draw if both conditions are now recorded all
+  // happen in one place (lib/xrpl/conditions.ts), after the response, with
+  // the time this request has left. If it is cut short, "Check again" and the
+  // daily check pick up exactly where it stopped.
   if (body.lien_waiver === true && updated.status === 'approved') {
     waitUntil((async () => {
       try {
-        const { isXrplConfigured, mintLienWaiverNFT } = await import('@/lib/xrpl/escrow')
-        const { runOrchestrator } = await import('@/lib/xrpl/orchestrator')
-
-        if ((draw as any).lien_waiver_nft_id) {
-          // Confirmed and recorded before: nothing to record again, just re-check release.
-          console.log('[Draws] Lien waiver already recorded — checking release')
-        } else if (isXrplConfigured()) {
-          // Mint Lien Waiver NFT (XLS-20, taxon 2) — Patent §IV
-          const nft = await mintLienWaiverNFT({
-            drawRequestId: params.id,
-            drawNumber: updated.request_number,
-            drawAmount: updated.amount,
-            waiverType: 'conditional',
-            // throughDate and gcSignatureHash will be populated when GC signs via BuildingBlock
-            // For now, the lender's confirmation triggers the NFT as proxy for GC waiver receipt
-          })
-
-          // Store NFT fields on draw record
-          await admin
-            .from('draw_requests')
-            .update({
-              lien_waiver_nft_id:        nft.nftTokenId,
-              lien_waiver_nft_hash:      nft.txnHash,
-              lien_waiver_nft_minted_at: new Date().toISOString(),
-            })
-            .eq('id', params.id)
-
-          console.log(`[Draws] Lien Waiver NFT minted — ID ${nft.nftTokenId} hash ${nft.txnHash}`)
-
-          // BB webhook: waiver NFT minted — one event per BB waiver on the draw
-          try {
-            const { data: bbWaivers } = await (supabase as any)
-              .from('lien_waivers')
-              .select('bb_waiver_id, bb_pay_app_id')
-              .eq('draw_request_id', params.id)
-              .not('bb_waiver_id', 'is', null)
-            const { sendWaiverNftMintedWebhooks } = await import('@/lib/webhooks/building-block')
-            await sendWaiverNftMintedWebhooks({
-              bcDrawId:   params.id,
-              nftTokenId: nft.nftTokenId,
-              nftTxnHash: nft.txnHash,
-              mintedAt:   new Date().toISOString(),
-              waivers:    bbWaivers ?? [],
-            })
-          } catch (webhookErr) {
-            console.warn('[BB webhook] waiver_nft_minted dispatch failed:', webhookErr)
-          }
-        } else {
-          console.log('[Draws] XRPL not configured — skipping lien waiver NFT mint')
-        }
-
-        // Run Verification Orchestrator — checks if inspector credential NFT
-        // is also present and auto-releases escrow if dual-condition is satisfied.
-        // On release it sends BB escrow_released + payment_confirmed itself.
-        const orchResult = await runOrchestrator(params.id, { deadline: startedAt + 55 * 1000 })
-        console.log(
-          `[Draws] Orchestrator result for draw ${params.id}:`,
-          `conditions=${orchResult.conditionsMet}`,
-          orchResult.escrowFinished ? `auto-funded! hash=${orchResult.finishHash}` : orchResult.reason
-        )
+        const { checkConditions } = await import('@/lib/xrpl/conditions')
+        const r = await checkConditions(admin, params.id, { deadline: startedAt + 55 * 1000 })
+        console.log(`[Draws] After the lien-waiver confirmation on ${params.id}: released=${r.released}${r.reason ? ` (${r.reason})` : ''}`)
       } catch (err) {
-        console.warn(
-          '[Draws] Lien waiver NFT/Orchestrator non-fatal error:',
-          err instanceof Error ? err.message : err
-        )
+        console.warn('[Draws] Lien-waiver record / release check failed (non-fatal):', err instanceof Error ? err.message : err)
       }
     })())
   }
 
   return NextResponse.json({ data: updated })
 }
+
+// Never keep a copy of a database, ledger, email or webhook answer. Without
+// this, Next.js stores the answers of calls made in a GET handler that reads
+// no cookie for a year, and the next run acts on the stale copy.
+export const fetchCache = 'force-no-store'

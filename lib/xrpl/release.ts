@@ -413,7 +413,18 @@ export async function releaseDraw(draw: {
   // The escrow cannot be finished before its hold period ends (30 seconds by
   // default). Both conditions can be met sooner than that: wait it out
   // rather than fail, since nothing would try again.
-  const wait = draw.escrow_finish_after ? new Date(draw.escrow_finish_after).getTime() + 4000 - Date.now() : 0
+  // The ledger compares the hold with the close time of its previous ledger,
+  // which can be several seconds behind the clock, so wait a margin past it.
+  const wait = draw.escrow_finish_after ? new Date(draw.escrow_finish_after).getTime() + 10000 - Date.now() : 0
   if (wait > 0 && wait <= 45000) await new Promise(res => setTimeout(res, wait))
-  return finishDrawEscrow({ escrowSequence: draw.escrow_sequence, drawRequestId: draw.id, trigger })
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await finishDrawEscrow({ escrowSequence: draw.escrow_sequence, drawRequestId: draw.id, trigger })
+    } catch (err) {
+      // "Too early" by the ledger's clock: the escrow is untouched. Wait a ledger or two and try again.
+      const early = /tecNO_PERMISSION/.test(err instanceof Error ? err.message : String(err))
+      if (!early || attempt >= 2) throw err
+      await new Promise(res => setTimeout(res, 7000))
+    }
+  }
 }

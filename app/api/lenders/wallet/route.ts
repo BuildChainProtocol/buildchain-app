@@ -87,3 +87,8 @@ export async function POST() {
     return NextResponse.json({ error: err instanceof Error ? err.message.slice(0, 200) : 'Xaman error' }, { status: 502 })
   }
 }
+
+// Never keep a copy of a database, ledger, email or webhook answer. Without
+// this, Next.js stores the answers of calls made in a GET handler that reads
+// no cookie for a year, and the next run acts on the stale copy.
+export const fetchCache = 'force-no-store'

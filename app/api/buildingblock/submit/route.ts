@@ -92,12 +92,11 @@ async function anchorBbInspection(opts: {
         passedAt:             opts.passedAt,
       })
     } catch (mintErr) {
-      console.warn('[BB submit] Credential NFT mint failed — inspection back to pending:',
+      // The inspection did pass: it stays "passed", with no ledger record yet.
+      // "Check again" and the daily check write a missing record
+      // (ensureInspectionCredential), so the draw is not left at a dead end.
+      console.warn('[BB submit] Credential NFT mint failed — left passed, to be recorded on the next check:',
         mintErr instanceof Error ? mintErr.message : mintErr)
-      await supabase
-        .from('inspections')
-        .update({ status: 'pending', submitted_at: null })
-        .eq('id', opts.inspectionId)
       return
     }
 
@@ -109,6 +108,7 @@ async function anchorBbInspection(opts: {
         credential_nft_minted_at: new Date().toISOString(),
       })
       .eq('id', opts.inspectionId)
+      .is('credential_nft_id', null)
     if (saveErr) {
       // On-ledger but not recorded: needs a hand fix with these values
       console.error(`[BB submit] Credential NFT ${nft.nftTokenId} (tx ${nft.txnHash}) minted but not saved on inspection ${opts.inspectionId}:`, saveErr.message)
@@ -546,3 +546,8 @@ export async function POST(req: NextRequest) {
     review_url:        `${baseUrl}/lender/approvals`,
   })
 }
+
+// Never keep a copy of a database, ledger, email or webhook answer. Without
+// this, Next.js stores the answers of calls made in a GET handler that reads
+// no cookie for a year, and the next run acts on the stale copy.
+export const fetchCache = 'force-no-store'

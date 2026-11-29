@@ -25,6 +25,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createClient as createServiceClient } from '@supabase/supabase-js'
 
 export const runtime = 'nodejs'
+// Approving creates an escrow on the ledger and waits for it.
+export const maxDuration = 60
 
 const VALID_DECISIONS = new Set(['approved', 'held', 'declined'])
 
@@ -119,6 +121,7 @@ export async function POST(
     return NextResponse.json({ error: 'already_approved', detail: 'This draw is already approved and its escrow exists; it can no longer be put on hold.' }, { status: 409 })
   }
 
+  let claimed = false
   const updates: Record<string, unknown> = {
     status: decision === 'held' ? 'submitted' : decision,   // "held" keeps BC in submitted; BB tracks hold
     reviewed_at: new Date().toISOString(),
@@ -130,6 +133,18 @@ export async function POST(
   // ── APPROVE: trigger XRPL EscrowCreate ───────────────────────────────────
   if (decision === 'approved') {
     // Who approved is in reviewed_by_note: approved_by holds a BuildChain user id.
+    // The approval is claimed first, so two approvals at once (a retry after a
+    // timeout, or Building Block and BuildChain's own screen together) create
+    // one escrow. If the escrow then fails, the claim is undone.
+    {
+      const { data: claim } = await supabase.from('draw_requests')
+        .update({ status: 'approved', reviewed_at: updates.reviewed_at })
+        .eq('id', drawId).eq('status', draw.status).select('id')
+      if (!claim?.length) {
+        return NextResponse.json({ error: 'already_approved', detail: 'This draw was decided a moment ago. Read it again.' }, { status: 409 })
+      }
+      claimed = true
+    }
     try {
       const { isXrplConfigured, createDrawEscrow } = await import('@/lib/xrpl/escrow')
       if (isXrplConfigured() && draw.escrow_sequence == null) {
@@ -153,6 +168,7 @@ export async function POST(
       // Never record an approval the ledger does not back.
       const msg = xrplError instanceof Error ? xrplError.message : String(xrplError)
       console.error('[XRPL] EscrowCreate failed (BB decision) — draw not approved:', msg.slice(0, 300))
+      await supabase.from('draw_requests').update({ status: draw.status }).eq('id', drawId).eq('status', 'approved').is('escrow_sequence', null)
       return NextResponse.json(
         { error: 'escrow_create_failed', detail: `The escrow could not be created on the XRP Ledger, so the draw was not approved. ${msg.slice(0, 200)}` },
         { status: 502 }
@@ -165,11 +181,17 @@ export async function POST(
     .from('draw_requests')
     .update(updates)
     .eq('id', drawId)
+    // Only if the draw is still as this decision found it: a decision that
+    // arrives late can never overwrite a draw that has moved on.
+    .eq('status', claimed ? 'approved' : draw.status)
     .select()
-    .single()
+    .maybeSingle()
 
   if (updateErr) {
     return NextResponse.json({ error: updateErr.message }, { status: 500 })
+  }
+  if (!updated) {
+    return NextResponse.json({ error: 'draw_final', detail: 'This draw changed while the decision was being recorded. Read it again.' }, { status: 409 })
   }
 
   // ── Audit log ─────────────────────────────────────────────────────────────
@@ -274,3 +296,8 @@ export async function POST(
     source:              'building_block',
   })
 }
+
+// Never keep a copy of a database, ledger, email or webhook answer. Without
+// this, Next.js stores the answers of calls made in a GET handler that reads
+// no cookie for a year, and the next run acts on the stale copy.
+export const fetchCache = 'force-no-store'

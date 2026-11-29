@@ -10,8 +10,9 @@
  * security, and every ledger transaction (test network, faucet wallets, a
  * test dollar token issued for the run).
  *
- * What is stood in for: the Xaman wallet service and Building Block. A small
- * server here plays each. "The lender's phone" is this script signing with
+ * What is stood in for: the Xaman wallet service, Building Block, Stripe and
+ * the email service. A small server here plays each (the last two only keep
+ * what they were sent). "The lender's phone" is this script signing with
  * the lender's test wallet, and "Building Block" checks each notice's
  * signature and keeps what it was sent (and can be switched off, to play an
  * outage). So this proves BuildChain's handling of every wallet answer and
@@ -53,7 +54,12 @@ const APP = `http://127.0.0.1:${APP_PORT}`
 const CRON_SECRET = 'rig-' + crypto.randomBytes(8).toString('hex')
 const BB_PORT = 4020
 const BB_SECRET = 'rig-bb-' + crypto.randomBytes(12).toString('hex')
+const BB_API_KEY = 'rig-bb-key-' + crypto.randomBytes(12).toString('hex')
+const MAIL_PORT = 4030
+const STRIPE_PORT = 4040
+const STRIPE_HOOK_SECRET = 'whsec_rig_' + crypto.randomBytes(12).toString('hex')
 const only = (process.argv.find(a => a.startsWith('--only=')) || '').slice(7)
+const want = n => !only || only.split(',').includes(n)
 
 let passed = 0
 const failures = []
@@ -140,10 +146,64 @@ function startBuildingBlock() {
 }
 const told = (drawId, event) => bbEvents.filter(e => e.bc_draw_id === drawId && e.event === event)
 
+// ── The stand-in email service and the stand-in Stripe ───────────────────────
+const mail = []                      // every email the site sent
+function startMail() {
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', c => { raw += c })
+    req.on('end', () => {
+      try { const j = JSON.parse(raw); mail.push({ to: [].concat(j.to || []).join(','), subject: j.subject || '', html: j.html || '' }) } catch { /* not JSON */ }
+      res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ id: crypto.randomUUID() }))
+    })
+  })
+  return new Promise(resolve => server.listen(MAIL_PORT, '127.0.0.1', () => resolve(server)))
+}
+const stripe = { customers: [], invoices: new Map(), calls: [] }
+function startStripe() {
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', c => { raw += c })
+    req.on('end', () => {
+      const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)) }
+      const form = Object.fromEntries(new URLSearchParams(raw))
+      const path = req.url.split('?')[0]
+      stripe.calls.push(`${req.method} ${path}`)
+      let m
+      if (req.method === 'POST' && path === '/v1/customers') { const c = { id: 'cus_' + crypto.randomBytes(6).toString('hex'), email: form.email, name: form.name }; stripe.customers.push(c); return send(200, c) }
+      if (req.method === 'POST' && path === '/v1/invoices') {
+        const inv = { id: 'in_' + crypto.randomBytes(6).toString('hex'), status: 'draft', hosted_invoice_url: null, amount_due: 0, customer: form.customer,
+          metadata: { bc_invoice_id: form['metadata[bc_invoice_id]'], bc_invoice_number: form['metadata[bc_invoice_number]'] } }
+        stripe.invoices.set(inv.id, inv); return send(200, inv)
+      }
+      if (req.method === 'POST' && path === '/v1/invoiceitems') { const inv = stripe.invoices.get(form.invoice); if (!inv) return send(404, { error: { message: 'no such invoice' } }); inv.amount_due += Number(form.amount); return send(200, { id: 'ii_x' }) }
+      if ((m = /^\/v1\/invoices\/(in_[0-9a-f]+)(\/(finalize|void))?$/.exec(path))) {
+        const inv = stripe.invoices.get(m[1])
+        if (!inv) return send(404, { error: { message: 'no such invoice' } })
+        if (req.method === 'GET') return send(200, inv)
+        if (req.method === 'DELETE') { stripe.invoices.delete(inv.id); return send(200, { deleted: true }) }
+        if (m[3] === 'finalize') { inv.status = 'open'; inv.hosted_invoice_url = `http://stripe.rig/pay/${inv.id}`; return send(200, inv) }
+        if (m[3] === 'void') { if (inv.status === 'paid') return send(400, { error: { message: 'paid invoices cannot be voided' } }); inv.status = 'void'; return send(200, inv) }
+      }
+      send(404, { error: { message: 'not played by the rig: ' + path } })
+    })
+  })
+  return new Promise(resolve => server.listen(STRIPE_PORT, '127.0.0.1', () => resolve(server)))
+}
+/** What Stripe would send when an invoice is paid, signed the way Stripe signs. */
+async function stripeSays(type, object, { secret = STRIPE_HOOK_SECRET } = {}) {
+  const raw = JSON.stringify({ id: 'evt_' + crypto.randomBytes(6).toString('hex'), type, data: { object } })
+  const t = Math.floor(Date.now() / 1000)
+  const v1 = crypto.createHmac('sha256', secret).update(`${t}.${raw}`).digest('hex')
+  const res = await fetch(`${APP}/api/webhooks/stripe`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'stripe-signature': `t=${t},v1=${v1}` }, body: raw })
+  return res.status
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────────────
 async function api(method, url, cookie, body) {
   const res = await fetch(APP + url, {
-    method, headers: { ...(cookie ? { Cookie: cookie } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    method, headers: { Connection: 'close', ...(cookie ? { Cookie: cookie } : {}),   // a fresh connection each time: the dev server closes idle ones under us
+      ...(body ? { 'Content-Type': 'application/json' } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}),
   })
   let json = null
@@ -210,7 +270,7 @@ async function main() {
   if (!bank) throw new Error('The test network faucet would not fund a wallet. Try again later.')
   const bankXrp = Number(await client.getXrpBalance(bank.address))
   const names = ['issuer', 'lender', 'bc', 'gc', 'sub1', 'sub2', 'sub3', 'loan']
-  const need = { loan: 14, bc: 12, lender: 8 }
+  const need = { loan: 14, bc: 26, lender: 8 }
   const total = names.reduce((t, n) => t + (need[n] || 5), 0)
   if (bankXrp < total + 3) throw new Error(`The faucet gave ${bankXrp} test XRP; the rig needs ${total + 3}`)
   const made = {}
@@ -243,6 +303,7 @@ async function main() {
   const lenderUser = await person('lender@rig.test', 'lender', 'Rig Lender')
   const borrowerUser = await person('builder@rig.test', 'borrower', 'Rig Builder')
   const otherLenderUser = await person('other-lender@rig.test', 'lender', 'Another Lender')
+  await person('admin@rig.test', 'admin', 'Rig Admin')
   const one = async (q) => { const { data, error } = await q; if (error) throw new Error(error.message); return data }
   const lenderRow = await one(db.from('lenders').insert({ company_name: 'Rig Lending', profile_id: lenderUser, xrp_address: lender.address, email: 'lender@rig.test' }).select().single())
   await one(db.from('lenders').insert({ company_name: 'Another Lending', profile_id: otherLenderUser, email: 'other-lender@rig.test' }).select().single())
@@ -253,6 +314,7 @@ async function main() {
   }).select().single())
   const projB = await project('Rig Tower (two-signature)', 'two_signature')
   const projA = await project('Rig Court (escrow)', 'token_escrow')
+  const projP = await project('Rig Row (pilot)', 'test_xrp')
   const newDraw = async (proj, payees) => {
     const net = payees.reduce((t, p) => t + p.amount, 0)
     return one(db.from('draw_requests').insert({
@@ -275,21 +337,27 @@ async function main() {
 
   const xaman = await startXaman()
   const bb = await startBuildingBlock()
+  const mailServer = await startMail()
+  const stripeServer = await startStripe()
+  fs.rmSync(path.join(root, '.next', 'cache', 'fetch-cache'), { recursive: true, force: true })   // copies of answers kept by an earlier run
   console.log('Starting the app against the test database (first start compiles; a minute or two)…')
   const app = await startApp({
     NEXT_PUBLIC_SUPABASE_URL: sb.url, NEXT_PUBLIC_SUPABASE_ANON_KEY: sb.anon, SUPABASE_SERVICE_ROLE_KEY: sb.service,
     NEXT_PUBLIC_APP_URL: APP, XRPL_NETWORK: TESTNET, XRPL_WALLET_SEED: bc.seed, XRPL_DEFAULT_DESTINATION: gc.address,
     SETTLEMENT_TOKEN_ISSUER: issuer.address, SETTLEMENT_TOKEN_CURRENCY: 'RLUSD',
     XAMAN_API_KEY: 'rig', XAMAN_API_SECRET: 'rig', XAMAN_API_BASE: `http://127.0.0.1:${XAMAN_PORT}`,
-    CRON_SECRET, RESEND_API_KEY: '', VERCEL: '',
-    BUILDINGBLOCK_WEBHOOK_URL: `http://127.0.0.1:${BB_PORT}`, BUILDINGBLOCK_WEBHOOK_SECRET: BB_SECRET,
+    CRON_SECRET, VERCEL: '',
+    RESEND_API_KEY: 're_rig', EMAIL_FROM: 'BuildChain <rig@rig.test>', RESEND_BASE_URL: `http://127.0.0.1:${MAIL_PORT}`,
+    STRIPE_SECRET_KEY: 'sk_test_rig', STRIPE_API_BASE: `http://127.0.0.1:${STRIPE_PORT}/v1`, STRIPE_WEBHOOK_SECRET: STRIPE_HOOK_SECRET,
+    BUILDINGBLOCK_WEBHOOK_URL: `http://127.0.0.1:${BB_PORT}`, BUILDINGBLOCK_WEBHOOK_SECRET: BB_SECRET, BUILDINGBLOCK_API_KEY: BB_API_KEY,
   })
-  const stop = async () => { try { app.kill() } catch {} try { xaman.close() } catch {} try { bb.close() } catch {} try { await client.disconnect() } catch {} }
+  const stop = async () => { try { app.kill() } catch {} try { xaman.close() } catch {} try { bb.close() } catch {} try { mailServer.close() } catch {} try { stripeServer.close() } catch {} try { await client.disconnect() } catch {} }
 
   try {
     const cookie = await sessionCookie(sb, 'lender@rig.test', password)
     const otherCookie = await sessionCookie(sb, 'other-lender@rig.test', password)
     const builderCookie = await sessionCookie(sb, 'builder@rig.test', password)
+    const adminCookie = await sessionCookie(sb, 'admin@rig.test', password)
     const cron = () => fetch(APP + '/api/cron/daily', { headers: { Authorization: `Bearer ${CRON_SECRET}` } }).then(r => r.json())
 
     /** The lender signs every payee on a draw, with two tabs open the whole time. */
@@ -313,10 +381,11 @@ async function main() {
       }
       return { asked: created - before, last }
     }
-    const check = drawId => api('POST', `/api/draws/${drawId}/conditions`, cookie)
+    // "Check again" is safe to press twice, so a dropped connection to the local app is retried once (and said).
+    const check = async drawId => { try { return await api('POST', `/api/draws/${drawId}/conditions`, cookie) } catch (e) { console.log('   (the local app dropped a connection: ' + ((e.cause && e.cause.code) || e.message) + '; asking again)'); await sleep(2000); return api('POST', `/api/draws/${drawId}/conditions`, cookie) } }
 
     // ── 1. A normal draw, with everything done twice at once ──────────────────
-    if (!only || only === '1') {
+    if (want('1')) {
       console.log('\n1. Two-signature draw: three payees (one not set up), two tabs, three release runs at once')
       const d = await newDraw(projB, [
         { sub_name: 'Rig Builders', wallet: gc.address, amount: 15000.25, bb_pay_app_id: 101 },
@@ -393,7 +462,7 @@ async function main() {
     }
 
     // ── 2. The run died after paying and before writing it down ───────────────
-    if (!only || only === '2') {
+    if (want('2')) {
       console.log('\n2. A release run that died after the payment went through')
       const d = await newDraw(projB, [
         { sub_name: 'Rig Builders', wallet: gc.address, amount: 7000, bb_pay_app_id: 201 },
@@ -428,6 +497,7 @@ async function main() {
       ok('but the builder was told anyway (people are not kept waiting on Building Block)', toldBuilder >= 1, `${toldBuilder} notices in the last 5 minutes`)
       bbDownFor = null                      // Building Block is back
       await db.from('fee_accruals').delete().eq('draw_request_id', d.id)
+      await db.from('draw_payments').update({ released_at: new Date(Date.now() - 31 * 60 * 1000).toISOString() }).eq('draw_request_id', d.id)   // the payments came before the draw closed, as they always do
       await db.from('draw_requests').update({ release_announced_at: null, funded_at: new Date(Date.now() - 30 * 60 * 1000).toISOString() }).eq('id', d.id)
       const before = (await one(db.from('notifications').select('id').eq('user_id', borrowerUser).eq('type', 'draw_funded'))).length
       const job = await cron()
@@ -446,7 +516,7 @@ async function main() {
     }
 
     // ── 3. A payee who can no longer be paid ──────────────────────────────────
-    if (!only || only === '3') {
+    if (want('3')) {
       console.log('\n3. A payee closes their wallet to the token after the lender has signed')
       const d = await newDraw(projB, [
         { sub_name: 'Rig Builders', wallet: gc.address, amount: 2000, bb_pay_app_id: 301 },
@@ -481,7 +551,7 @@ async function main() {
     }
 
     // ── 4. Escrow: a sign request lost track of, and two releases at once ─────
-    if (!only || only === '4') {
+    if (want('4')) {
       console.log('\n4. Lender escrow: a signed request the app lost track of, then two release runs at once')
       const d = await newDraw(projA, [
         { sub_name: 'Rig Builders', wallet: gc.address, amount: 4000, bb_pay_app_id: 401 },
@@ -517,7 +587,7 @@ async function main() {
     }
 
     // ── 5. The funding desk ───────────────────────────────────────────────────
-    if (!only || only === '5') {
+    if (want('5')) {
       console.log('\n5. The funding desk: deposits, refunds, committed money, withdrawals, more slots')
       const fundReq = (body, c = cookie) => api('POST', '/api/funding', c, body)
       const outcome = async (id) => {
@@ -614,8 +684,249 @@ async function main() {
       const early = await fundReq({ projectId: projA.id, kind: 'escrow_cancel', paymentId: locked.id })
       ok('an escrow cannot be taken back before the date the ledger allows', locked.status === 'locked' && early.status === 409 && /on or after/i.test(early.json.error || ''), `${locked.status} ${early.status} ${String(early.json.error || '').slice(0, 70)}`)
     }
+
+    // ── 6. The pilot, exactly as a first user meets it ────────────────────────
+    if (want('6')) {
+      console.log('\n6. The pilot (test XRP): submit, approve, the inspector\'s link, lien-waiver confirmation, release')
+      const xrp = async a => Number(await client.getXrpBalance(a))
+      const made = await api('POST', '/api/draws', builderCookie, { project_id: projP.id, amount: 12000, net_amount: 10800, retainage_held: 1200, retainage_rate: 0.1, purpose: 'Framing', phase: 'Framing' })
+      const id = made.json.data && made.json.data.id
+      ok('the builder submits a draw', !!id && made.json.data.status === 'submitted' && cents(made.json.data.net_amount) === 1080000, `${made.status} ${String(made.json.error || '')}`)
+      ok('the lender is emailed that a draw needs review', mail.some(m => /lender@rig\.test/.test(m.to)), `${mail.length} emails so far`)
+      const forged = await api('POST', '/api/draws', builderCookie, { project_id: projP.id, amount: 500, status: 'funded', lien_waiver: true, inspection_done: true, escrow_sequence: 7 })
+      ok('a builder cannot submit a draw that is already "funded" or pre-verified', forged.json.data && forged.json.data.status === 'submitted' && forged.json.data.lien_waiver === false && forged.json.data.inspection_done === false && forged.json.data.escrow_sequence == null, JSON.stringify(forged.json.data && [forged.json.data.status, forged.json.data.lien_waiver, forged.json.data.escrow_sequence]))
+      const notTheirs = await api('PATCH', `/api/draws/${id}`, otherCookie, { status: 'approved' })
+      const bySelf = await api('PATCH', `/api/draws/${id}`, builderCookie, { status: 'approved' })
+      ok('neither another lender nor the builder can approve it', [403, 404].includes(notTheirs.status) && bySelf.status === 403, `${notTheirs.status} ${bySelf.status}`)
+
+      const start = { gc: await xrp(gc.address), drawn: await drawn(projP.id), escrows: (await client.request({ command: 'account_objects', account: bc.address, type: 'escrow', ledger_index: 'validated' })).result.account_objects.length }
+      const approvals = await atOnce(2, () => api('PATCH', `/api/draws/${id}`, cookie, { status: 'approved' }))
+      let dn = await drawNow(id)
+      await sleep(5000)
+      const escrowsNow = (await client.request({ command: 'account_objects', account: bc.address, type: 'escrow', ledger_index: 'validated' })).result.account_objects.length
+      ok('two approvals at once approve it once and create one escrow on the ledger', dn.status === 'approved' && dn.escrow_sequence != null && escrowsNow === start.escrows + 1, `${approvals.map(a => a.status).join(',')}; escrows +${escrowsNow - start.escrows}`)
+      const early = await check(id)
+      ok('nothing is released on approval alone', early.json.released === false && (await drawNow(id)).status === 'approved')
+
+      // The inspection: requested by an admin, done by the inspector through the emailed link.
+      const asked = await api('POST', '/api/inspections', adminCookie, { draw_request_id: id, inspector_name: 'Pat Inspector', inspector_email: 'pat@rig.test' })
+      const insp = (await one(db.from('inspections').select('*').eq('draw_request_id', id)))[0]
+      const invite = mail.find(m => /pat@rig\.test/.test(m.to))
+      ok('the inspector is emailed a link that carries their own key', [200, 201].includes(asked.status) && !!insp && !!invite && invite.html.includes(`/inspect/${insp.token}`), `${asked.status} ${String(asked.json.error || '')}`)
+      const lenderAsks = await api('POST', '/api/inspections', cookie, { draw_request_id: id, inspector_name: 'X', inspector_email: 'x@rig.test' })
+      ok('only an admin can request an inspection', lenderAsks.status === 403, String(lenderAsks.status))
+      const wrongKey = await api('PATCH', `/api/inspections/${crypto.randomUUID()}`, null, { status: 'passed' })
+      const passes = await atOnce(2, () => api('PATCH', `/api/inspections/${insp.token}`, null, { status: 'passed', notes: 'Framing complete' }))
+      ok('a made-up link does nothing, and the real one is accepted exactly once', wrongKey.status === 404 && passes.filter(x => x.status === 200).length === 1 && passes.filter(x => x.status === 409).length === 1, `${wrongKey.status}; ${passes.map(x => x.status).join(',')}`)
+      let cred = null
+      for (let i = 0; i < 30 && !cred; i++) { await sleep(3000); cred = (await one(db.from('inspections').select('credential_nft_id').eq('id', insp.id).single())).credential_nft_id }
+      ok('the passed inspection is recorded on the ledger', !!cred, cred ? String(cred).slice(0, 16) + '…' : 'no credential after 90 s')
+      ok('one condition alone releases nothing', (await drawNow(id)).status === 'approved')
+
+      // The lender confirms the lien waivers; with both recorded, the draw releases by itself.
+      const confirms = await atOnce(2, () => api('PATCH', `/api/draws/${id}`, cookie, { lien_waiver: true }))   // a double click
+      const confirm = confirms[0]
+      for (let i = 0; i < 40 && (await drawNow(id)).status !== 'funded'; i++) { await sleep(4000); if (i > 12 && i % 5 === 0) await check(id) }
+      dn = await drawNow(id)
+      ok('with both conditions recorded the draw releases without anyone pressing anything', confirm.status === 200 && dn.status === 'funded' && !!dn.lien_waiver_nft_id && !!dn.escrow_finish_hash, `${confirm.status} ${dn.status}`)
+      ok('the escrow\'s 1 test XRP reached the builder\'s wallet, once', Math.abs((await xrp(gc.address)) - start.gc - 1) < 0.001, String((await xrp(gc.address)) - start.gc))
+      ok('the loan counts what the draw pays out (its net, not the retainage held back), once', cents(await drawn(projP.id)) === cents(start.drawn + 10800), String(await drawn(projP.id) - start.drawn))
+      for (let i = 0; i < 12 && !(await drawNow(id)).release_announced_at; i++) await sleep(1500)
+      const fee = await one(db.from('fee_accruals').select('*').eq('draw_request_id', id))
+      ok('one fee line on the same figure, waived: "no funds moved"', fee.length === 1 && cents(fee[0].release_amount) === 1080000 && fee[0].waived === true && /test network/i.test(fee[0].waiver_reason || ''), JSON.stringify(fee.map(f => [f.release_amount, f.waived, f.waiver_reason])))
+      const notes = await one(db.from('notifications').select('body').eq('user_id', borrowerUser).eq('type', 'draw_funded').order('created_at', { ascending: false }).limit(3))
+      const mine = notes.filter(n => n.body.includes(dn.request_number) && /10,800/.test(n.body))
+      ok('the builder is told once, with the amount paid and that no funds were transferred', mine.length === 1 && /no funds were transferred/i.test(mine[0].body), JSON.stringify(notes.map(n => n.body.slice(0, 90))))
+      ok('Building Block hears each step once: approved, inspection recorded, waiver recorded, released',
+        told(id, 'draw_approved').length === 1 && told(id, 'inspector_nft_minted').length === 1 && told(id, 'waiver_nft_minted').length === 1 && told(id, 'escrow_released').length === 1 &&
+        told(id, 'escrow_released')[0].network === 'testnet' && told(id, 'escrow_released')[0].funds_moved === false && bbEvents.filter(e => e.bc_draw_id === id).every(e => e._valid),
+        ['draw_approved', 'inspector_nft_minted', 'waiver_nft_minted', 'escrow_released', 'escrow_failed'].map(e => `${e}:${told(id, e).length}`).join(' '))
+      const againFund = await api('PATCH', `/api/draws/${id}`, cookie, { status: 'funded' })
+      const againDecline = await api('PATCH', `/api/draws/${id}`, cookie, { status: 'declined', decline_reason: 'too late' })
+      ok('a released draw cannot be funded again or declined', cents(await drawn(projP.id)) === cents(start.drawn + 10800) && againDecline.status === 409 && (await drawNow(id)).status === 'funded', `${againFund.status} ${againDecline.status}`)
+
+      // Hold, take off hold, decline.
+      const h = await api('POST', '/api/draws', builderCookie, { project_id: projP.id, amount: 900, purpose: 'Hold me' })
+      const hid = h.json.data.id
+      const held = await api('PATCH', `/api/draws/${hid}`, cookie, { status: 'held', hold_reason: 'Need the permit first' })
+      const approveHeld = await api('PATCH', `/api/draws/${hid}`, cookie, { status: 'funded' })
+      const back = await api('PATCH', `/api/draws/${hid}`, cookie, { status: 'submitted' })
+      ok('a draw can be put on hold and taken off it, and cannot be funded while held', held.status === 200 && approveHeld.status === 409 && back.status === 200 && (await drawNow(hid)).status === 'submitted' && told(hid, 'draw_held').length === 1, `${held.status} ${approveHeld.status} ${back.status}`)
+
+      // The usual order on a busy day: the inspection passes first, then the
+      // lender approves and confirms the waivers in the same breath.
+      console.log('   …inspection first, then approve and confirm within a second of each other')
+      const submitDraw = async (amount, purpose) => (await api('POST', '/api/draws', builderCookie, { project_id: projP.id, amount, purpose })).json.data.id
+      const inspectAndPass = async (drawId) => {
+        await api('POST', '/api/inspections', adminCookie, { draw_request_id: drawId, inspector_name: 'Pat Inspector', inspector_email: 'pat@rig.test' })
+        const row = (await one(db.from('inspections').select('*').eq('draw_request_id', drawId)))[0]
+        await api('PATCH', `/api/inspections/${row.token}`, null, { status: 'passed' })
+        for (let i = 0; i < 30; i++) { await sleep(3000); if ((await one(db.from('inspections').select('credential_nft_id').eq('id', row.id).single())).credential_nft_id) return true }
+        return false
+      }
+      const q = await submitDraw(2500, 'Quick')
+      ok('an inspection that passes before the approval is still recorded on the ledger', await inspectAndPass(q))
+      const gcQ = await xrp(gc.address)
+      await api('PATCH', `/api/draws/${q}`, cookie, { status: 'approved' })
+      await api('PATCH', `/api/draws/${q}`, cookie, { lien_waiver: true })
+      for (let i = 0; i < 45 && (await drawNow(q)).status !== 'funded'; i++) await sleep(3000)
+      ok('approve then confirm straight away: the draw releases by itself, with no failure reported to anyone',
+        (await drawNow(q)).status === 'funded' && Math.abs((await xrp(gc.address)) - gcQ - 1) < 0.001 && told(q, 'escrow_failed').length === 0 && told(q, 'escrow_released').length === 1,
+        `${(await drawNow(q)).status}; failed notices ${told(q, 'escrow_failed').length}`)
+
+      // The release went through on the ledger, but the app never heard (the
+      // run was cut off), AND the waiver record had failed to write earlier.
+      console.log('   …a release whose confirmation was lost, and a waiver record that failed to write')
+      const lost = await submitDraw(3300, 'Lost')
+      await inspectAndPass(lost)
+      await api('PATCH', `/api/draws/${lost}`, cookie, { status: 'approved' })
+      let ld = await drawNow(lost)
+      // The lender confirmed, but the ledger record of it was never written:
+      // (a run died while writing it, so its 90-second claim is still held)
+      await db.from('draw_requests').update({ lien_waiver: true, lien_waiver_confirmed_at: new Date().toISOString(), lien_waiver_nft_minted_at: new Date().toISOString() }).eq('id', lost)
+      // ...and the escrow is finished on the ledger without the app knowing.
+      const preimage = crypto.createHmac('sha256', bc.seed).update(`buildchain:escrow-condition:${lost}`).digest()
+      const fingerprint = crypto.createHash('sha256').update(preimage).digest('hex')
+      await sleep(Math.max(0, new Date(ld.escrow_finish_after).getTime() + 12000 - Date.now()))
+      const gcL = await xrp(gc.address), drawnL = await drawn(projP.id)
+      const outside = await ledgerSend(bc, { TransactionType: 'EscrowFinish', Account: bc.address, Owner: bc.address, OfferSequence: ld.escrow_sequence,
+        Condition: ('A0258020' + fingerprint + '810120').toUpperCase(), Fulfillment: ('A0228020' + preimage.toString('hex')).toUpperCase() })
+      const again = await check(lost)
+      for (let i = 0; i < 45 && (await drawNow(lost)).status !== 'funded'; i++) { await sleep(3000); await check(lost) }
+      ld = await drawNow(lost)
+      ok('"Check again" writes the waiver record that had failed, instead of saying the lender never confirmed', !!ld.lien_waiver_nft_id && !/has not confirmed/i.test(again.json.reason || ''), String(again.json.reason || '').slice(0, 90))
+      ok('and finds the release already on the ledger: the draw closes under that transaction, paid and counted once',
+        ld.status === 'funded' && ld.escrow_finish_hash === outside.hash && Math.abs((await xrp(gc.address)) - gcL - 1) < 0.001 && cents(await drawn(projP.id)) === cents(drawnL + 3300) && told(lost, 'escrow_failed').length === 0,
+        `${ld.status}; same transaction ${ld.escrow_finish_hash === outside.hash}; drawn +${await drawn(projP.id) - drawnL}`)
+
+      // Building Block relays the lender's approval twice (its own retry after a timeout).
+      const viaBb = await submitDraw(1800, 'Via Building Block')
+      const escrowCount = async () => (await client.request({ command: 'account_objects', account: bc.address, type: 'escrow', ledger_index: 'validated' })).result.account_objects.length
+      const before = await escrowCount()
+      const decide = body => fetch(`${APP}/api/buildingblock/draws/${viaBb}/decision`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${BB_API_KEY}` }, body: JSON.stringify(body) }).then(async r => ({ status: r.status, json: await r.json().catch(() => ({})) }))
+      const noKey = await fetch(`${APP}/api/buildingblock/draws/${viaBb}/decision`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer wrong' }, body: JSON.stringify({ decision: 'approved', decided_by: 'x' }) })
+      const twice = await atOnce(2, () => decide({ decision: 'approved', decided_by: 'Lender at Building Block' }))
+      await sleep(5000)
+      ok('an approval relayed twice by Building Block creates one escrow; without its key, nothing', noKey.status === 401 && (await drawNow(viaBb)).status === 'approved' && (await escrowCount()) === before + 1 && twice.some(x => x.status === 200), `${noKey.status}; ${twice.map(x => x.status).join(',')}; escrows +${(await escrowCount()) - before}`)
+      const byHand = await api('PATCH', `/api/draws/${viaBb}`, cookie, { status: 'funded' })
+      ok('a draw cannot be released by hand before both conditions are recorded', byHand.status === 409 && (await drawNow(viaBb)).status === 'approved', String(byHand.status))
+    }
+
+    // ── 7. Line items and the schedule of values ──────────────────────────────
+    if (want('7')) {
+      console.log('\n7. Line items and the schedule of values')
+      const line = async (no, desc, value) => (await api('POST', '/api/budget-lines', builderCookie, { project_id: projP.id, line_no: no, description: desc, scheduled_value: value })).json.data
+      const a = await line('01', 'Foundation', 50000), b = await line('02', 'Framing', 80000), c = await line('03', 'Unused line', 1000)
+      ok('the builder sets up a schedule of values', !!(a && b && c))
+      const d = (await api('POST', '/api/draws', builderCookie, { project_id: projP.id, amount: 1, purpose: 'Lines' })).json.data
+      const body = { draw_request_id: d.id, lines: [
+        { budget_line_item_id: a.id, scheduled_value: 50000, work_completed_period: 10000, materials_stored: 0 },
+        { budget_line_item_id: b.id, scheduled_value: 80000, work_completed_period: 5000, materials_stored: 0 } ] }
+      const first = await api('POST', '/api/draw-lines', builderCookie, body)
+      const second = await api('POST', '/api/draw-lines', builderCookie, body)
+      const lines = await one(db.from('draw_line_items').select('id').eq('draw_request_id', d.id))
+      const dn = await drawNow(d.id)
+      ok('saving a draw\'s lines twice leaves one copy, not two', first.status === 200 && second.status === 200 && lines.length === 2, `${first.status}/${second.status}, ${lines.length} lines`)
+      ok('the draw\'s amounts follow its lines: gross, retainage held, net', cents(dn.amount) === 1500000 && cents(dn.retainage_held) === 150000 && cents(dn.net_amount) === 1350000, `${dn.amount} ${dn.retainage_held} ${dn.net_amount}`)
+      const byLender = await api('POST', '/api/draw-lines', cookie, { draw_request_id: d.id, lines: [{ budget_line_item_id: a.id, scheduled_value: 50000, work_completed_period: 1, materials_stored: 0 }] })
+      const byOther = await api('POST', '/api/draw-lines', otherCookie, body)
+      ok('the lender cannot change the builder\'s lines, and they are still there', byLender.status === 403 && [403, 404].includes(byOther.status) && (await one(db.from('draw_line_items').select('id').eq('draw_request_id', d.id))).length === 2, `${byLender.status} ${byOther.status}`)
+      const usedLine = await api('DELETE', `/api/budget-lines/${a.id}`, builderCookie)
+      const lenderDel = await api('DELETE', `/api/budget-lines/${c.id}`, cookie)
+      const builderDel = await api('DELETE', `/api/budget-lines/${c.id}`, builderCookie)
+      const gone = await api('DELETE', `/api/budget-lines/${c.id}`, builderCookie)
+      ok('a line billed on a draw cannot be removed; an unused one can, by its builder only', usedLine.status === 409 && lenderDel.status === 403 && builderDel.status === 200 && gone.status === 404, `${usedLine.status} ${lenderDel.status} ${builderDel.status} ${gone.status}`)
+    }
+
+    // ── 8. Fee invoices, with Stripe ──────────────────────────────────────────
+    if (want('8')) {
+      console.log('\n8. Fee invoices: build, send, pay online, pay by transfer, void')
+      // Fee lines as real-money releases would leave them (the test network's own lines are never invoiced).
+      const monthOf = back => { const n = new Date(); const dt = new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth() - back, 15)); return { month: dt.toISOString().slice(0, 7), at: dt.toISOString() } }
+      const feeLine = async (back, released) => {
+        const dr = await one(db.from('draw_requests').insert({ project_id: projB.id, amount: released, net_amount: released, status: 'funded', funded_at: monthOf(back).at, release_announced_at: monthOf(back).at, settlement_method: 'two_signature', settlement_amount: released, submitted_by: borrowerUser }).select().single())
+        return one(db.from('fee_accruals').insert({ draw_request_id: dr.id, project_id: projB.id, lender_id: lenderRow.id, released_at: monthOf(back).at, release_amount: released, rate_bps: 30, fee_amount: Math.round(released * 0.3) / 100, waived: false, settlement_method: 'two_signature', network: 'mainnet' }).select().single())
+      }
+      await feeLine(1, 100000)
+      const build = back => api('POST', '/api/fees/invoices', adminCookie, { lender_id: lenderRow.id, month: monthOf(back).month })
+      const act = (invId, body) => api('PATCH', `/api/fees/invoices/${invId}`, adminCookie, body)
+      const inv = invId => one(db.from('fee_invoices').select('*').eq('id', invId).single())
+
+      const byLender = await api('POST', '/api/fees/invoices', cookie, { lender_id: lenderRow.id, month: monthOf(1).month })
+      const b1 = await build(1)
+      let i1 = await inv(b1.json.invoiceId)
+      ok('only an admin builds an invoice; it gathers the month\'s fees', byLender.status === 403 && b1.status === 201 && cents(i1.amount_due) === 30000 && cents(i1.released_total) === 10000000 && i1.status === 'draft', `${byLender.status} ${b1.status} ${i1.amount_due}`)
+      const again = await build(1)
+      ok('the same month cannot be invoiced twice', again.status === 409, String(again.status))
+      const draftSeen = await api('GET', `/api/fees/invoices/${i1.id}`, cookie)
+      ok('the lender cannot see a draft', draftSeen.status === 404, String(draftSeen.status))
+
+      const mailBefore = mail.length
+      const sent = await act(i1.id, { action: 'send' })
+      i1 = await inv(i1.id)
+      const s1 = stripe.invoices.get(i1.stripe_invoice_id)
+      const note = mail.slice(mailBefore).find(m => /lender@rig\.test/.test(m.to))
+      ok('sending opens the same invoice in Stripe for the same amount and emails the lender a pay link', sent.status === 200 && i1.status === 'sent' && !!s1 && s1.status === 'open' && s1.amount_due === 30000 && !!note && note.html.includes(s1.hosted_invoice_url), `${sent.status} ${i1.status} ${s1 && s1.amount_due}`)
+      const sentTwice = await act(i1.id, { action: 'send' })
+      ok('it cannot be sent twice, and Stripe has one invoice for it', sentTwice.status === 409 && [...stripe.invoices.values()].filter(x => x.metadata.bc_invoice_id === i1.id).length === 1, String(sentTwice.status))
+      const seen = await api('GET', `/api/fees/invoices/${i1.id}`, cookie)
+      const seenByOther = await api('GET', `/api/fees/invoices/${i1.id}`, otherCookie)
+      ok('the lender sees their sent invoice; another lender does not', seen.status === 200 && seenByOther.status === 404, `${seen.status} ${seenByOther.status}`)
+
+      const forged = await stripeSays('invoice.paid', { id: s1.id, metadata: s1.metadata, amount_paid: 30000, livemode: false }, { secret: 'whsec_wrong' })
+      const short = await stripeSays('invoice.paid', { id: s1.id, metadata: s1.metadata, amount_paid: 100, livemode: false })
+      ok('a payment notice with a wrong signature, or for the wrong amount, does not mark it paid', forged === 400 && short === 200 && (await inv(i1.id)).status === 'sent', `${forged} ${short} ${(await inv(i1.id)).status}`)
+      const paid = await stripeSays('invoice.paid', { id: s1.id, metadata: s1.metadata, amount_paid: 30000, livemode: false })
+      i1 = await inv(i1.id)
+      ok('Stripe\'s real notice marks it paid, with Stripe\'s reference', paid === 200 && i1.status === 'paid' && String(i1.payment_reference).includes(s1.id), `${paid} ${i1.status} ${i1.payment_reference}`)
+
+      // Paid by bank transfer instead: the online copy must be closed so it cannot be paid twice.
+      await feeLine(2, 200000)
+      const b2 = await build(2)
+      await act(b2.json.invoiceId, { action: 'send' })
+      let i2 = await inv(b2.json.invoiceId)
+      const s2 = stripe.invoices.get(i2.stripe_invoice_id)
+      const wire = await act(i2.id, { action: 'mark_paid', payment_reference: 'WIRE-20261128' })
+      i2 = await inv(i2.id)
+      ok('marking it paid by transfer closes the Stripe copy, so the pay link is dead', wire.status === 200 && i2.status === 'paid' && s2.status === 'void', `${wire.status} ${i2.status} ${s2.status}`)
+      await stripeSays('invoice.paid', { id: s2.id, metadata: s2.metadata, amount_paid: 60000, livemode: false })
+      ok('a late online payment notice does not overwrite the transfer on record', (await inv(i2.id)).payment_reference === 'WIRE-20261128')
+
+      // Void and re-issue.
+      await feeLine(3, 50000)
+      const b3 = await build(3)
+      await act(b3.json.invoiceId, { action: 'send' })
+      const i3 = await inv(b3.json.invoiceId)
+      const v = await act(i3.id, { action: 'void' })
+      const freed = await one(db.from('fee_accruals').select('id').eq('invoice_id', i3.id))
+      const b3b = await build(3)
+      const i3b = b3b.json.invoiceId ? await inv(b3b.json.invoiceId) : {}
+      ok('voiding closes the Stripe copy and frees the fees; the corrected invoice gets a new number and the old one stays on file',
+        v.status === 200 && (await inv(i3.id)).status === 'void' && stripe.invoices.get(i3.stripe_invoice_id).status === 'void' && freed.length === 0 && b3b.status === 201 && i3b.number !== i3.number && cents(i3b.amount_due) === 15000,
+        `${v.status} ${b3b.status} ${i3.number} -> ${i3b.number}`)
+      const voidPaid = await act(i1.id, { action: 'void' })
+      ok('a paid invoice cannot be voided', voidPaid.status === 409, String(voidPaid.status))
+      // A fee line that turns up late, for a month already invoiced, is not lost: it goes on the next invoice built.
+      await feeLine(4, 10000)
+      await feeLine(5, 20000)
+      const b4 = await build(4)
+      const i4 = b4.json.invoiceId ? await inv(b4.json.invoiceId) : {}
+      ok('a fee line from an earlier month that was never invoiced is picked up by the next invoice', b4.status === 201 && cents(i4.amount_due) === 9000 && cents(i4.released_total) === 3000000, `${b4.status} ${i4.amount_due} on ${i4.released_total}`)
+      const pilotLines = await one(db.from('fee_accruals').select('id, invoice_id').eq('network', 'testnet'))
+      ok('fee lines from the test network are never put on an invoice', pilotLines.every(l => l.invoice_id == null), `${pilotLines.length} test-network lines`)
+    }
   } finally {
     await stop()
+  }
+
+  {
+
+    // The app must never keep a copy of a database, ledger, email or webhook answer.
+
+    const kept = fs.existsSync(path.join(root, '.next', 'cache', 'fetch-cache')) ? fs.readdirSync(path.join(root, '.next', 'cache', 'fetch-cache')).length : 0
+
+    ok('no route kept a copy of any answer to reuse later (stale records)', kept === 0, kept + ' copies kept')
+
   }
 
   console.log(failures.length
@@ -624,4 +935,4 @@ async function main() {
   if (failures.length) process.exitCode = 1
 }
 
-main().catch(e => { console.error('\nThe rig stopped: ' + (e && e.stack || e)); process.exitCode = 1; setTimeout(() => process.exit(1), 1500) })
+main().catch(e => { console.error('\nThe rig stopped: ' + (e && e.stack || e) + (e && e.cause ? '\n  cause: ' + (e.cause.code || '') + ' ' + (e.cause.message || e.cause) : '')); process.exitCode = 1; setTimeout(() => process.exit(1), 1500) })

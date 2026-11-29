@@ -16,7 +16,9 @@
 
 import crypto from 'crypto'
 
-const API = 'https://api.stripe.com/v1'
+// The end-to-end test rig stands in for Stripe on a developer's machine. On
+// the hosted site (VERCEL is set there) this is always Stripe.
+const API = (!process.env.VERCEL && process.env.STRIPE_API_BASE) || 'https://api.stripe.com/v1'
 
 export function isStripeConfigured(): boolean {
   return !!process.env.STRIPE_SECRET_KEY

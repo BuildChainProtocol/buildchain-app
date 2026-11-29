@@ -30,6 +30,7 @@
  */
 
 import { createClient } from '@supabase/supabase-js'
+import { createHash } from 'crypto'
 import { waitUntil } from '@vercel/functions'
 import type { Client } from 'xrpl'
 import { getConnectedClient } from './client'
@@ -77,6 +78,14 @@ class ReleaseInProgress extends Error {}
 /** The draw is waiting on the lender, not broken. Not a failure either. */
 class WaitingOnLender extends Error {}
 
+/** Something is waiting on a person pressing "Check again": tell the owner, quietly. */
+async function tellOwnerToCheckAgain(requestNumber: string, drawId: string, body: string): Promise<void> {
+  try {
+    const { alertOwner } = await import('@/lib/alerts')
+    await alertOwner({ title: `Draw ${requestNumber} needs "Check again"`, body: `${body} Open Draw Requests and use "Check again".`, link: '/admin/draws', details: { draw: drawId } })
+  } catch { /* never let reporting a problem cause another */ }
+}
+
 export interface OrchestratorResult {
   drawId: string
   /** True when BOTH on-ledger conditions are simultaneously satisfied */
@@ -101,11 +110,23 @@ function serviceDb() {
 }
 
 /**
+ * The key the site uses to call its own follow-on route. CRON_SECRET when it
+ * is set; otherwise one derived from the server's database key, which every
+ * deployment has, so follow-on runs work before the owner has set anything.
+ * It never leaves the server except on a call to the site's own address.
+ */
+export function internalKey(): string | null {
+  if (process.env.CRON_SECRET) return process.env.CRON_SECRET
+  const base = process.env.SUPABASE_SERVICE_ROLE_KEY
+  return base ? createHash('sha256').update(`buildchain-internal:${base}`).digest('hex') : null
+}
+
+/**
  * Hand the rest of a long release to a fresh run. Returns false when that is
  * not possible (no CRON_SECRET, or it has been handed on too many times).
  */
-async function continueInNewRun(drawId: string, hop: number): Promise<boolean> {
-  const secret = process.env.CRON_SECRET
+export async function continueInNewRun(drawId: string, hop: number): Promise<boolean> {
+  const secret = internalKey()
   if (!secret || hop >= MAX_HOPS) return false
   try {
     // The receiving route answers at once and works in the background.
@@ -221,6 +242,7 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number; /** 
       const refused: string[] = []
       let inProgress = false
       let outOfTime = false
+      let startedOne = false
       const stamp = () => new Date().toISOString()
       // Paid in passes: a payee signed for while a pass is running (the lender
       // signing for someone who was on hold) is picked up by the next pass,
@@ -238,7 +260,8 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number; /** 
           if (p.status === 'released') continue
           if (!['locked', 'failed', 'releasing'].includes(p.status)) continue      // held or withdrawn: not paid
           // No payment is started that could not finish before this run is stopped.
-          if (Date.now() - startedAt > PAY_BUDGET_MS || (opts.deadline && Date.now() + WORST_PAYMENT_MS > opts.deadline)) { outOfTime = true; break }
+          // (The first payment of a run is always made: a run that pays nobody helps nobody.)
+          if (Date.now() - startedAt > PAY_BUDGET_MS || (startedOne && opts.deadline && Date.now() + WORST_PAYMENT_MS > opts.deadline)) { outOfTime = true; break }
           // Claim the payment, so two runs at once can never both submit it.
           // A claim left behind by a run that died is taken over after 3 minutes.
           let claimed: any[] | null = null
@@ -250,6 +273,7 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number; /** 
               .eq('id', p.id).eq('status', 'releasing').eq('updated_at', p.updated_at).select('id')).data
           }
           if (!claimed?.length) { inProgress = true; continue }
+          startedOne = true
 
           const sig = Array.isArray(p.payment_signatures) ? p.payment_signatures[0] : p.payment_signatures
           try {
@@ -341,7 +365,8 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number; /** 
       }
       if (outOfTime) {
         if (await continueInNewRun(drawId, hop)) throw new ReleaseInProgress('The remaining payees are being paid in a follow-on run')
-        throw new Error('This draw has more payees than one run can pay and the rest could not be handed on. Use "Check again" to pay the remaining payees.')
+        await tellOwnerToCheckAgain(draw.request_number, drawId, 'Some payees on this draw are paid and the rest are waiting: one run could not pay them all and the follow-on run could not be started.')
+        throw new ReleaseInProgress('The remaining payees are waiting; use "Check again" to pay them')
       }
 
       // Read the record back: it decides what happens next, not this run's memory.
@@ -382,13 +407,14 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number; /** 
       // short hold period has passed, in a follow-on run.
       const escrow = await createDrawEscrow({
         destinationAddress: (draw as any).gc_wallet ?? (draw.projects as any)?.borrowers?.xrp_address ?? undefined,
-        drawAmountUsd: draw.amount, drawRequestId: drawId, projectId: draw.project_id,
+        drawAmountUsd: draw.net_amount ?? draw.amount, drawRequestId: drawId, projectId: draw.project_id,
       })
       await supabase.from('draw_requests').update({
         escrow_sequence: escrow.escrowSequence, escrow_txn_hash: escrow.txnHash, escrow_finish_after: escrow.finishAfter.toISOString(),
       }).eq('id', drawId).eq('status', 'approved').is('escrow_sequence', null)
       if (await continueInNewRun(drawId, hop)) throw new ReleaseInProgress('The draw\'s missing escrow was created; its release follows')
-      throw new Error('This draw had been approved without its escrow. The escrow has now been created. Use "Check again" in a minute to release it.')
+      await tellOwnerToCheckAgain(draw.request_number, drawId, 'This draw had been approved without its escrow. The escrow has now been created; it can be released in about a minute.')
+      throw new ReleaseInProgress('The draw\'s missing escrow was created; use "Check again" in a minute to release it')
     } else {
       console.log('[Orchestrator] XRPL not configured — transitioning without on-chain finish')
     }
@@ -405,7 +431,7 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number; /** 
 
     // What this release paid: for a dollar-token draw the payments the ledger
     // made (a payee on hold is not in it); for the pilot, the draw's amount.
-    const paidAmount: number = tokenSettled ? (releasedUsd as number) : Number(draw.amount)
+    const paidAmount: number = tokenSettled ? (releasedUsd as number) : Number(draw.net_amount ?? draw.amount)
 
     // Funded, and counted against the loan, in one database step. Only one
     // caller can win this; the loser has nothing left to do or announce.
@@ -515,7 +541,7 @@ export async function announceRelease(supabase: any, drawId: string, trigger: 'm
   const tokenSettled = isTokenMethod(draw.settlement_method)
   // What THIS release paid. A payee paid later, on their own, has their own
   // fee line and notice and is not counted here a second time.
-  let paidAmount = tokenSettled ? Number(draw.settlement_amount ?? 0) : Number(draw.amount)
+  let paidAmount = tokenSettled ? Number(draw.settlement_amount ?? 0) : Number(draw.net_amount ?? draw.amount)
   if (tokenSettled) {
     const { data: pays, error: paysErr } = await supabase.from('draw_payments').select('amount, late').eq('draw_request_id', drawId).eq('status', 'released')
     if (!paysErr && pays?.length) {

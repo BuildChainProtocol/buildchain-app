@@ -36,13 +36,28 @@ export async function POST(req: NextRequest) {
   // Load prior draw totals per budget line item for this project
   const { data: draw } = await supabase
     .from('draw_requests')
-    .select('project_id, retainage_rate, status, settlement_state')
+    .select('project_id, retainage_rate, status, settlement_state, bb_draw_id, projects ( borrowers ( profile_id ) )')
     .eq('id', draw_request_id)
     .single()
 
   if (!draw) return NextResponse.json({ error: 'Draw not found' }, { status: 404 })
+  // Being able to read the draw is not enough (its lender can too): only the
+  // project's builder or an admin sets its line items.
+  {
+    const { data: me } = await supabase.from('profiles').select('role').eq('id', user.id).single()
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    if ((me as any)?.role !== 'admin' && (draw as any).projects?.borrowers?.profile_id !== user.id) {
+      return NextResponse.json({ error: 'Only the project\'s builder or an admin can set a draw\'s line items' }, { status: 403 })
+    }
+  }
   if (!['draft', 'submitted', 'pending'].includes((draw as any).status) || (draw as any).settlement_state) {
     return NextResponse.json({ error: 'The line items of a draw can no longer be changed once the lender is signing it, or it is approved, funded or declined' }, { status: 409 })
+  }
+
+  // A draw sent by Building Block carries Building Block's own pay applications
+  // and payees; rewriting its lines here would break the match between them.
+  if ((draw as any).bb_draw_id != null) {
+    return NextResponse.json({ error: 'This draw came from Building Block; change its line items there' }, { status: 409 })
   }
 
   // Compute each row
@@ -80,9 +95,16 @@ export async function POST(req: NextRequest) {
   // does not allow it), so the old lines were never removed and every save
   // added a second copy. The caller's right to change this draw is checked
   // above; the replacement itself is done by the server.
-  const { error: clearErr } = await serviceClient().from('draw_line_items').delete().eq('draw_request_id', draw_request_id)
-  if (clearErr) return NextResponse.json({ error: clearErr.message }, { status: 500 })
+  // The new lines go in first (as the caller, so the database's own rules
+  // apply); the old ones are removed only once that has worked, so a failure
+  // never leaves the draw with no lines.
+  const { data: oldLines } = await serviceClient().from('draw_line_items').select('id').eq('draw_request_id', draw_request_id)
   const { data, error } = await supabase.from('draw_line_items').insert(rows).select()
+  if (!error && (oldLines ?? []).length) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const { error: clearErr } = await serviceClient().from('draw_line_items').delete().in('id', (oldLines as any[]).map(l => l.id))
+    if (clearErr) return NextResponse.json({ error: clearErr.message }, { status: 500 })
+  }
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
 
@@ -95,7 +117,12 @@ export async function POST(req: NextRequest) {
     retainage_held: Math.round(retainageTotal * 100) / 100,
     net_amount: Math.round(netTotal * 100) / 100,
     updated_at: new Date().toISOString(),
-  }).eq('id', draw_request_id)
+  }).eq('id', draw_request_id).in('status', ['draft', 'submitted', 'pending']).is('settlement_state', null)
 
   return NextResponse.json({ data })
 }
+
+// Never keep a copy of a database, ledger, email or webhook answer. Without
+// this, Next.js stores the answers of calls made in a GET handler that reads
+// no cookie for a year, and the next run acts on the stale copy.
+export const fetchCache = 'force-no-store'

@@ -479,8 +479,10 @@ async function finish(supabase: any, requestId: string, quick = false) {
       }).eq('id', paymentId).in('status', ['locked', 'failed', 'releasing', 'pending', 'held'])
       if (r.kind === 'withdraw_release') mark = mark.eq('release_ticket', Number((r.txjson as any)?.TicketSequence))
       const { data: marked } = await mark.select('id')
-      if (marked?.length) await admin.from('payment_signatures').delete().eq('payment_id', paymentId)
-      if (r.draw_request_id) await settleDrawAfterTakeBack(admin, r.draw_request_id, r.kind === 'withdraw_release' ? 'withdrawn' : 'taken_back')
+      if (marked?.length) {
+        await admin.from('payment_signatures').delete().eq('payment_id', paymentId)
+        if (r.draw_request_id) await settleDrawAfterTakeBack(admin, r.draw_request_id, r.kind === 'withdraw_release' ? 'withdrawn' : 'taken_back')
+      }
     }
     await admin.from('activity_log').insert({
       project_id: r.project_id, action: `funding_${r.kind}`, entity_type: 'project', entity_id: r.project_id,
@@ -500,3 +502,8 @@ async function finish(supabase: any, requestId: string, quick = false) {
     return unclaim()
   }
 }
+
+// Never keep a copy of a database, ledger, email or webhook answer. Without
+// this, Next.js stores the answers of calls made in a GET handler that reads
+// no cookie for a year, and the next run acts on the stale copy.
+export const fetchCache = 'force-no-store'

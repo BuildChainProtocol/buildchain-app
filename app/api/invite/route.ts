@@ -102,3 +102,8 @@ export async function POST(request: NextRequest) {
 
   return NextResponse.json({ success: true, userId: data.user?.id })
 }
+
+// Never keep a copy of a database, ledger, email or webhook answer. Without
+// this, Next.js stores the answers of calls made in a GET handler that reads
+// no cookie for a year, and the next run acts on the stale copy.
+export const fetchCache = 'force-no-store'
