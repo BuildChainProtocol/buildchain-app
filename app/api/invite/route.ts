@@ -11,7 +11,7 @@ import { appUrl } from '@/lib/app-url'
  * On first sign-in, migration 006 trigger auto-links profile_id.
  */
 export async function POST(request: NextRequest) {
-  const supabase = createClient()
+  const supabase = await createClient()
 
   // Auth check — caller must be admin
   const { data: { user } } = await supabase.auth.getUser()

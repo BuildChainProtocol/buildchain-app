@@ -3,7 +3,7 @@ import { redirect } from 'next/navigation'
 import DocumentUploadButton from '@/components/ui/DocumentUploadButton'
 
 export default async function BorrowerDocumentsPage() {
-  const supabase = createClient()
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) redirect('/login')
 

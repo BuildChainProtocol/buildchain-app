@@ -3,8 +3,9 @@ import { createClient } from '@/lib/supabase/server'
 import { serviceClient } from '@/lib/supabase/service'
 
 // PUT /api/budget-lines/[id]
-export async function PUT(req: NextRequest, { params }: { params: { id: string } }) {
-  const supabase = createClient()
+export async function PUT(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  const params = await ctx.params
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 
@@ -27,8 +28,9 @@ export async function PUT(req: NextRequest, { params }: { params: { id: string }
 // it), so this used to fail for everyone. The caller must be an admin or the
 // project's own builder, the people who manage a schedule of values; the
 // delete itself is then done by the server.
-export async function DELETE(_req: NextRequest, { params }: { params: { id: string } }) {
-  const supabase = createClient()
+export async function DELETE(_req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  const params = await ctx.params
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 

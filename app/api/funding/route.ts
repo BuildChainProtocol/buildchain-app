@@ -37,7 +37,7 @@ const dollars = (n: number) => new Intl.NumberFormat('en-US', { style: 'currency
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 async function session(): Promise<{ supabase: any; userId: string; role: string } | NextResponse> {
-  const supabase = createClient()
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   const { data: profile } = await supabase.from('profiles').select('role').eq('id', user.id).single()

@@ -33,9 +33,8 @@ const nextConfig = {
   async headers() {
     return [{ source: '/:path*', headers: securityHeaders }]
   },
-  experimental: {
-    // Next.js 14 key (renamed to serverExternalPackages in v15)
-    //
+  // Packages the server loads itself instead of bundling.
+  //
     // xrpl v5 / ripple-keypairs v3 / @xrplf/isomorphic ship CJS builds that
     // require() @noble/* and @scure/* packages, which went pure-ESM in v2.x.
     //
@@ -45,7 +44,7 @@ const nextConfig = {
     //
     // We keep xrpl and deps as EXTERNAL (not bundled) so webpack doesn't touch
     // them. Node.js 22 then loads them at runtime with require() of ESM working.
-    serverComponentsExternalPackages: [
+  serverExternalPackages: [
       'xrpl',
       'ripple-keypairs',
       'ripple-address-codec',
@@ -59,8 +58,7 @@ const nextConfig = {
       'ws',
       'bufferutil',
       'utf-8-validate',
-    ],
-  },
+  ],
   typescript: {
     ignoreBuildErrors: true,
   },

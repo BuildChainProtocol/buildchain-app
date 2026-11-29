@@ -3,7 +3,7 @@ import { formatCurrency, getDrawProgress, getStageLabel, timeAgo } from '@/lib/u
 import Link from 'next/link'
 
 export default async function BorrowerProjectsPage() {
-  const supabase = createClient()
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
 
   const { data: borrower } = await supabase

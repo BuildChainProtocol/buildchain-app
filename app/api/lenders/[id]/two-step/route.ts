@@ -14,8 +14,9 @@ export const runtime = 'nodejs'
  */
 const fail = (error: string, status: number) => NextResponse.json({ error }, { status })
 
-export async function DELETE(_request: NextRequest, { params }: { params: { id: string } }) {
-  const supabase = createClient()
+export async function DELETE(_request: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  const params = await ctx.params
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return fail('Unauthorized', 401)
   const { data: me } = await supabase.from('profiles').select('role').eq('id', user.id).single()

@@ -18,7 +18,7 @@ const METHODS = ['test_xrp', 'token_escrow', 'two_signature']
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function load(id: string): Promise<{ supabase: any; project: any } | NextResponse> {
-  const supabase = createClient()
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   const { data: profile } = await supabase.from('profiles').select('role').eq('id', user.id).single()
@@ -31,7 +31,8 @@ async function load(id: string): Promise<{ supabase: any; project: any } | NextR
   return { supabase, project }
 }
 
-export async function GET(_req: NextRequest, { params }: { params: { id: string } }) {
+export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  const params = await ctx.params
   const loaded = await load(params.id)
   if (loaded instanceof NextResponse) return loaded
   const { project } = loaded
@@ -65,7 +66,8 @@ export async function GET(_req: NextRequest, { params }: { params: { id: string 
   return NextResponse.json(out)
 }
 
-export async function POST(req: NextRequest, { params }: { params: { id: string } }) {
+export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  const params = await ctx.params
   const loaded = await load(params.id)
   if (loaded instanceof NextResponse) return loaded
   const { supabase, project } = loaded

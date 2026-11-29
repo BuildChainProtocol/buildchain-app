@@ -47,8 +47,9 @@ import { sameKey } from '@/lib/api-key'
 
 export async function POST(
   req: NextRequest,
-  { params }: { params: { id: string } }
+  ctx: { params: Promise<{ id: string }> }
 ) {
+  const params = await ctx.params
   // ── Auth: Bearer BUILDINGBLOCK_API_KEY ───────────────────────────────────
   const auth = req.headers.get('authorization') || ''
   const token = auth.replace('Bearer ', '').trim()

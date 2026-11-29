@@ -12,7 +12,7 @@ export const runtime = 'nodejs'
 // `lenders`, so the write goes through the service key, after this route has
 // found the caller's own record from their session.
 export async function PUT(request: NextRequest) {
-  const supabase = createClient()
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return NextResponse.json({ error: 'Sign in to change your wallet' }, { status: 401 })
 

@@ -4,7 +4,7 @@ import { formatCurrency, getDrawProgress, timeAgo } from '@/lib/utils'
 import Link from 'next/link'
 
 export default async function AdminDashboard() {
-  const supabase = createClient()
+  const supabase = await createClient()
 
   // Fetch all data in parallel
   const [

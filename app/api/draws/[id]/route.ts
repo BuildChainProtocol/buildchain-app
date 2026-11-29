@@ -17,7 +17,8 @@ export const maxDuration = 60
 // Returns the current draw record. Accepts:
 //   - Supabase auth (browser session)
 //   - Bearer BUILDINGBLOCK_API_KEY (for Building Block sync polls)
-export async function GET(request: NextRequest, { params }: { params: { id: string } }) {
+export async function GET(request: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  const params = await ctx.params
   // Two auth paths:
   //  - Bearer BUILDINGBLOCK_API_KEY → use service-role client (bypasses RLS)
   //  - Supabase session → use session client (RLS applies)
@@ -33,7 +34,7 @@ export async function GET(request: NextRequest, { params }: { params: { id: stri
       process.env.SUPABASE_SERVICE_ROLE_KEY!
     )
   } else {
-    supabase = createClient()
+    supabase = await createClient()
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
@@ -101,9 +102,10 @@ export async function GET(request: NextRequest, { params }: { params: { id: stri
 // 'submitted' is accepted only to take a held draw off hold.
 const SETTABLE_STATUSES = new Set(['approved', 'held', 'declined', 'funded', 'submitted'])
 
-export async function PATCH(request: NextRequest, { params }: { params: { id: string } }) {
+export async function PATCH(request: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  const params = await ctx.params
   const startedAt = Date.now()
-  const supabase = createClient()
+  const supabase = await createClient()
 
   // Only these fields are ever read from the request. Nothing else the caller
   // sends can reach the draw row (amounts, escrow hashes, NFT ids, payees and

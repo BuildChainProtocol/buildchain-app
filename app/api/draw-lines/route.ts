@@ -4,7 +4,7 @@ import { createClient } from '@/lib/supabase/server'
 
 // GET /api/draw-lines?draw_request_id=xxx
 export async function GET(req: NextRequest) {
-  const supabase = createClient()
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 
@@ -24,7 +24,7 @@ export async function GET(req: NextRequest) {
 // POST /api/draw-lines  — batch upsert all line items for a draw
 // Body: { draw_request_id, lines: [{ budget_line_item_id, work_completed_period, materials_stored, retainage_rate }] }
 export async function POST(req: NextRequest) {
-  const supabase = createClient()
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 

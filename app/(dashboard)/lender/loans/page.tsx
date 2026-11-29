@@ -11,7 +11,7 @@ function StageBadge({ stage }: { stage: string }) {
 }
 
 export default async function LenderLoansPage() {
-  const supabase = createClient()
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
 
   // Get lender profile tied to this user

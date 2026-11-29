@@ -37,8 +37,9 @@ function optionalText(v: unknown, max = 300): string | null | undefined {
   return t === '' ? null : t
 }
 
-export async function PATCH(request: NextRequest, { params }: { params: { id: string } }) {
-  const supabase = createClient()
+export async function PATCH(request: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  const params = await ctx.params
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return fail('Unauthorized', 401)
 

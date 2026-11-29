@@ -5,7 +5,7 @@ import { formatCurrency, getDrawProgress } from '@/lib/utils'
 import Link from 'next/link'
 
 export default async function LenderDashboard() {
-  const supabase = createClient()
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) redirect('/login')
 

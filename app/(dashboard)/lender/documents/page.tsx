@@ -33,7 +33,7 @@ interface DocRow {
 }
 
 export default async function LenderDocumentsPage() {
-  const supabase = createClient()
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
 
   const { data: lender } = await supabase

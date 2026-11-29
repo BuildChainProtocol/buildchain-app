@@ -6,13 +6,14 @@ import AuthHashForward from '@/components/shared/AuthHashForward'
 // version is live: look for it in the bottom-right corner of the page.
 const BUILD_ID = 'v9'
 
-export default function LoginPage({
+export default async function LoginPage({
   searchParams,
 }: {
-  searchParams: { error?: string }
+  searchParams: Promise<{ error?: string }>
 }) {
-  const errorMessage = searchParams.error
-    ? decodeURIComponent(searchParams.error)
+  const { error: errorParam } = await searchParams
+  const errorMessage = errorParam
+    ? decodeURIComponent(errorParam)
     : null
 
   return (

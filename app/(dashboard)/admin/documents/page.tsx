@@ -3,7 +3,7 @@ import { timeAgo } from '@/lib/utils'
 import DocumentReviewButtons from '@/components/admin/DocumentReviewButtons'
 
 export default async function AdminDocumentsPage() {
-  const supabase = createClient()
+  const supabase = await createClient()
   // documents has two links to profiles (uploaded_by and reviewed_by), so the
   // embed must say which one it means or the whole query fails.
   const { data: documents, error: queryError } = await supabase

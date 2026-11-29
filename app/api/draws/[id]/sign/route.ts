@@ -67,7 +67,7 @@ const isFee = (r: any) => r?.kind === 'protocol_fee'
 type Open = { paymentId: string; qrPng: string | null; url: string | null; pushed: boolean; cancelAfter: string | null }
 
 async function load(id: string): Promise<{ admin: any; draw: any } | NextResponse> {
-  const supabase = createClient()
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   const { data: profile } = await supabase.from('profiles').select('role').eq('id', user.id).single()
@@ -372,7 +372,8 @@ async function finalize(admin: any, draw: any, method: string): Promise<boolean>
   return true
 }
 
-export async function POST(_req: NextRequest, { params }: { params: { id: string } }) {
+export async function POST(_req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  const params = await ctx.params
   const loaded = await load(params.id)
   if (loaded instanceof NextResponse) return loaded
   const { admin, draw } = loaded
@@ -551,7 +552,8 @@ export async function POST(_req: NextRequest, { params }: { params: { id: string
   }
 }
 
-export async function GET(_req: NextRequest, { params }: { params: { id: string } }) {
+export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  const params = await ctx.params
   const loaded = await load(params.id)
   if (loaded instanceof NextResponse) return loaded
   const { admin, draw } = loaded

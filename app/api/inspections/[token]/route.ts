@@ -35,8 +35,9 @@ function getServiceClient() {
 // (no sensitive borrower/lender data exposed)
 export async function GET(
   _request: NextRequest,
-  { params }: { params: { token: string } }
+  ctx: { params: Promise<{ token: string }> }
 ) {
+  const params = await ctx.params
   const supabase = getServiceClient()
 
   const { data: inspection, error } = await supabase
@@ -65,8 +66,9 @@ export async function GET(
 // Inspector submits their result
 export async function PATCH(
   request: NextRequest,
-  { params }: { params: { token: string } }
+  ctx: { params: Promise<{ token: string }> }
 ) {
+  const params = await ctx.params
   const startedAt = Date.now()
   const supabase = getServiceClient()
 

@@ -6,7 +6,7 @@ import Link from 'next/link'
 import BorrowerDrawsSection from '@/components/borrower/DrawsSection'
 
 export default async function BorrowerDashboard() {
-  const supabase = createClient()
+  const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) redirect('/login')
 

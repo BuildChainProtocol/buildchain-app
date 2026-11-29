@@ -3,7 +3,7 @@ import { formatCurrency, getDrawProgress } from '@/lib/utils'
 import Link from 'next/link'
 
 export default async function AdminProjectsPage() {
-  const supabase = createClient()
+  const supabase = await createClient()
   const { data: projects } = await supabase
     .from('projects')
     .select('*, borrowers(company_name), lenders(company_name)')
