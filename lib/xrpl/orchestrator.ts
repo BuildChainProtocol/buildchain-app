@@ -35,7 +35,7 @@ import { waitUntil } from '@vercel/functions'
 import type { Client } from 'xrpl'
 import { getConnectedClient } from './client'
 import { createDrawEscrow, isXrplConfigured } from './escrow'
-import { isTokenMethod, PaymentCannotRelease, releaseDraw, releasePayment, ReleaseNeedsNewSignature } from './release'
+import { DrawNoLongerApproved, isTokenMethod, PaymentCannotRelease, releaseDraw, releasePayment, ReleaseNeedsNewSignature } from './release'
 import { ledgerName, onTestNetwork, pilotNote } from '@/lib/network'
 import { appUrl } from '@/lib/app-url'
 import { sendEmail } from '@/lib/email/send'
@@ -397,7 +397,18 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number; /** 
       escrowFinishHash = paid[0].release_txn_hash ?? null
       result.finishHash = escrowFinishHash ?? undefined
     } else if (isXrplConfigured() && draw.escrow_sequence != null) {
-      const finish = await releaseDraw(draw as any, 'orchestrator')
+      // A decline can arrive while the escrow's short hold is waited out: ask
+      // again just before the ledger step, and stop quietly if so.
+      const stillApproved = async () => {
+        const { data: d } = await supabase.from('draw_requests').select('status').eq('id', drawId).single()
+        return d?.status === 'approved'
+      }
+      let finish: { txnHash: string }
+      try { finish = await releaseDraw(draw as any, 'orchestrator', stillApproved) }
+      catch (err) {
+        if (err instanceof DrawNoLongerApproved) throw new ReleaseInProgress(err.message)
+        throw err
+      }
       escrowFinishHash = finish.txnHash
       result.finishHash = escrowFinishHash
       console.log(`[Orchestrator] EscrowFinish OK — hash ${escrowFinishHash}`)
@@ -461,6 +472,23 @@ export async function runOrchestrator(drawId: string, opts: { hop?: number; /** 
       if (tokenSettled) {
         try { const { reconcileLate } = await import('./late-payment'); await reconcileLate(supabase, drawId) }
         catch (err) { console.warn('[Orchestrator] late reconcile failed (the daily check repeats it):', err instanceof Error ? err.message : err) }
+      } else {
+        // Pilot: if the draw is not funded after all, it was declined in the
+        // instant between the last look and the ledger step. Say what is true:
+        // the test escrow is finished, the draw is not released or counted.
+        const { data: nowDraw } = await supabase.from('draw_requests').select('status').eq('id', drawId).single()
+        if (nowDraw?.status !== 'funded') {
+          result.escrowFinished = false
+          result.reason = `This draw became "${nowDraw?.status ?? 'unknown'}" at the moment of release. It was not released or counted against the loan.`
+          try {
+            const { alertOwner } = await import('@/lib/alerts')
+            await alertOwner({
+              title: `Draw ${draw.request_number} was ${nowDraw?.status ?? 'changed'} at the moment of its release`,
+              body: `The draw's test escrow (1 test XRP, no funds) was finished on the ledger an instant after the draw was ${nowDraw?.status ?? 'changed'}. The draw stays ${nowDraw?.status ?? 'as it is'}: nothing was counted against the loan and nobody was told it was released. No action is needed.`,
+              link: '/admin/draws', details: { draw: drawId, escrow_finish: escrowFinishHash },
+            })
+          } catch { /* reporting only */ }
+        }
       }
       return result
     }

@@ -403,12 +403,19 @@ export async function releasePayment(
   }
 }
 
-/** The pilot method: finish the draw's single test escrow. */
+/** The draw stopped being approved while its release was waiting; nothing was released. */
+export class DrawNoLongerApproved extends Error {}
+
+/**
+ * The pilot method: finish the draw's single test escrow.
+ * `stillApproved` is asked after the wait and before each try, so a decline
+ * that arrives while the escrow's hold is being waited out stops the release.
+ */
 export async function releaseDraw(draw: {
   id: string
   escrow_sequence?: number | null
   escrow_finish_after?: string | null
-}, trigger: 'manual' | 'orchestrator'): Promise<{ txnHash: string }> {
+}, trigger: 'manual' | 'orchestrator', stillApproved?: () => Promise<boolean>): Promise<{ txnHash: string }> {
   if (draw.escrow_sequence == null) throw new Error('This draw has no escrow to release')
   // The escrow cannot be finished before its hold period ends (30 seconds by
   // default). Both conditions can be met sooner than that: wait it out
@@ -418,6 +425,7 @@ export async function releaseDraw(draw: {
   const wait = draw.escrow_finish_after ? new Date(draw.escrow_finish_after).getTime() + 10000 - Date.now() : 0
   if (wait > 0 && wait <= 45000) await new Promise(res => setTimeout(res, wait))
   for (let attempt = 0; ; attempt++) {
+    if (stillApproved && !(await stillApproved())) throw new DrawNoLongerApproved('This draw is no longer approved; nothing was released')
     try {
       return await finishDrawEscrow({ escrowSequence: draw.escrow_sequence, drawRequestId: draw.id, trigger })
     } catch (err) {

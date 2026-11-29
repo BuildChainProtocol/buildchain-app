@@ -810,6 +810,36 @@ async function main() {
       ok('an approval relayed twice by Building Block creates one escrow; without its key, nothing', noKey.status === 401 && (await drawNow(viaBb)).status === 'approved' && (await escrowCount()) === before + 1 && twice.some(x => x.status === 200), `${noKey.status}; ${twice.map(x => x.status).join(',')}; escrows +${(await escrowCount()) - before}`)
       const byHand = await api('PATCH', `/api/draws/${viaBb}`, cookie, { status: 'funded' })
       ok('a draw cannot be released by hand before both conditions are recorded', byHand.status === 409 && (await drawNow(viaBb)).status === 'approved', String(byHand.status))
+
+      // Declined while its release is waiting out the escrow's hold.
+      console.log('   …a decline that arrives while the release is waiting; a declined draw\'s leftover escrow')
+      const racer = await submitDraw(900, 'Declined mid-release')
+      await inspectAndPass(racer)
+      const gcR = await xrp(gc.address), drawnR = await drawn(projP.id)
+      await api('PATCH', `/api/draws/${racer}`, cookie, { status: 'approved' })
+      await api('PATCH', `/api/draws/${racer}`, cookie, { lien_waiver: true })       // the release starts and waits about 40 s
+      await sleep(8000)
+      const declineR = await api('PATCH', `/api/draws/${racer}`, cookie, { status: 'declined', decline_reason: 'Rig: changed my mind' })
+      await sleep(50000)
+      const rd = await drawNow(racer)
+      ok('a draw declined while its release was waiting is not released, counted or announced',
+        declineR.status === 200 && rd.status === 'declined' && !rd.escrow_finish_hash && Math.abs((await xrp(gc.address)) - gcR) < 0.001 && cents(await drawn(projP.id)) === cents(drawnR) && told(racer, 'escrow_released').length === 0 && told(racer, 'escrow_failed').length === 0,
+        `${declineR.status} ${rd.status}; builder +${(await xrp(gc.address)) - gcR}; released notices ${told(racer, 'escrow_released').length}, failed ${told(racer, 'escrow_failed').length}`)
+
+      // Its escrow is still on the ledger. Past its cancel date the daily check takes it back.
+      // (The real one cancels after 90 days, so the rig swaps in one that cancels in 20 seconds.)
+      const rippleNow = () => Math.floor(Date.now() / 1000) - 946684800
+      const shortSeq = (await client.request({ command: 'account_info', account: bc.address, ledger_index: 'current' })).result.account_data.Sequence
+      await ledgerSend(bc, { TransactionType: 'EscrowCreate', Account: bc.address, Destination: gc.address, Amount: '1000000', FinishAfter: rippleNow() + 6, CancelAfter: rippleNow() + 20 })
+      let madeThere = true
+      try { await client.request({ command: 'ledger_entry', escrow: { owner: bc.address, seq: shortSeq }, ledger_index: 'validated' }) } catch { madeThere = false }
+      if (!madeThere) throw new Error('rig: the short-lived escrow is not on the ledger under sequence ' + shortSeq)
+      await db.from('draw_requests').update({ escrow_sequence: shortSeq, reviewed_at: new Date(Date.now() - 100 * 24 * 3600 * 1000).toISOString() }).eq('id', racer)
+      await sleep(34000)
+      const tidy = await cron()
+      let stillThere = true
+      try { await client.request({ command: 'ledger_entry', escrow: { owner: bc.address, seq: shortSeq }, ledger_index: 'validated' }) } catch { stillThere = false }
+      ok('the daily check takes back a declined draw\'s unused escrow once the ledger allows it', !stillThere && (await drawNow(racer)).escrow_sequence == null && JSON.stringify(tidy.reconcile || tidy).includes('taken back'), `on ledger ${stillThere}; ${JSON.stringify(tidy.reconcile || tidy).slice(0, 140)}`)
     }
 
     // ── 7. Line items and the schedule of values ──────────────────────────────
@@ -876,9 +906,13 @@ async function main() {
       const forged = await stripeSays('invoice.paid', { id: s1.id, metadata: s1.metadata, amount_paid: 30000, livemode: false }, { secret: 'whsec_wrong' })
       const short = await stripeSays('invoice.paid', { id: s1.id, metadata: s1.metadata, amount_paid: 100, livemode: false })
       ok('a payment notice with a wrong signature, or for the wrong amount, does not mark it paid', forged === 400 && short === 200 && (await inv(i1.id)).status === 'sent', `${forged} ${short} ${(await inv(i1.id)).status}`)
-      const paid = await stripeSays('invoice.paid', { id: s1.id, metadata: s1.metadata, amount_paid: 30000, livemode: false })
+      const owing = await stripeSays('invoice.paid', { id: s1.id, metadata: s1.metadata, total: 30000, amount_paid: 20000, amount_remaining: 10000, livemode: false })
+      ok('a notice for the right invoice with money still owing does not mark it paid', owing === 200 && (await inv(i1.id)).status === 'sent')
+      // $200 by card and $100 from a credit balance the lender holds in Stripe: settled in full.
+      const paid = await stripeSays('invoice.paid', { id: s1.id, metadata: s1.metadata, total: 30000, amount_paid: 20000, amount_remaining: 0, livemode: false })
       i1 = await inv(i1.id)
       ok('Stripe\'s real notice marks it paid, with Stripe\'s reference', paid === 200 && i1.status === 'paid' && String(i1.payment_reference).includes(s1.id), `${paid} ${i1.status} ${i1.payment_reference}`)
+      ok('an invoice settled partly from a credit balance in Stripe is paid, and the record says how', /100\.00 of it from the customer's credit balance/.test(String(i1.payment_reference)), String(i1.payment_reference))
 
       // Paid by bank transfer instead: the online copy must be closed so it cannot be paid twice.
       await feeLine(2, 200000)

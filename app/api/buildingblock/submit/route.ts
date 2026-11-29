@@ -251,6 +251,7 @@ export async function POST(req: NextRequest) {
         .from('draw_requests')
         .select('id, status')
         .in('id', drawIds)
+        .eq('project_id', projectId)
         .not('status', 'in', '("declined","failed")')
 
       if (activeDraws && activeDraws.length > 0) {
@@ -427,7 +428,17 @@ export async function POST(req: NextRequest) {
   }
 
   if (drawLineRows.length > 0) {
-    await supabase.from('draw_line_items').insert(drawLineRows)
+    const { error: linesErr } = await supabase.from('draw_line_items').insert(drawLineRows)
+    if (linesErr) {
+      // A draw without its line items would release with nothing to say who
+      // is paid what. Take the draw back out, so sending it again starts clean.
+      console.error('[BB submit] line items could not be saved; the draw was not kept:', linesErr.message)
+      await supabase.from('draw_requests').delete().eq('id', draw.id)
+      return NextResponse.json({
+        error: 'line_items_not_saved',
+        detail: 'The draw was not saved because its line items could not be stored. Nothing was kept; send it again.',
+      }, { status: 500 })
+    }
   }
 
   // ── Save lien waivers ─────────────────────────────────────────────────────

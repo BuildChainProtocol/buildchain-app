@@ -227,6 +227,35 @@ export async function GET(req: NextRequest) {
       const l = d.projects?.lenders
       if (!l?.xrp_address || !l?.profile_id) problems.push(`Draw ${d.request_number} is locked, but its lender no longer has a wallet or an account on file`)
     }
+
+    // e. A declined pilot draw's test escrow stays on the ledger until its
+    //    cancel date (90 days by default). Past that date it is taken back, so
+    //    BuildChain's test wallet does not fill up with dead escrows.
+    {
+      const cancelDays = Math.max(1, parseInt(process.env.XRPL_ESCROW_CANCEL_AFTER_DAYS ?? '90', 10) || 90)
+      const { data: dead } = await db.from('draw_requests')
+        .select('id, request_number, escrow_sequence')
+        .eq('status', 'declined').not('escrow_sequence', 'is', null).is('escrow_finish_hash', null)
+        .lt('reviewed_at', old(cancelDays * 24 * 60 + 60)).limit(5)
+      if ((dead ?? []).length) {
+        const { cancelDrawEscrow, isXrplConfigured } = await import('@/lib/xrpl/escrow')
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        for (const d of (dead ?? []) as any[]) {
+          if (!isXrplConfigured() || !timeLeft()) break
+          try {
+            const r = await cancelDrawEscrow({ escrowSequence: Number(d.escrow_sequence) })
+            if (r === 'not_yet') continue
+            const { error: clearErr } = await db.from('draw_requests').update({ escrow_sequence: null }).eq('id', d.id).eq('status', 'declined')
+            if (clearErr) throw new Error(`the escrow is off the ledger but the record could not be updated: ${clearErr.message}`)
+            fixed.push(r === 'cancelled'
+              ? `Draw ${d.request_number} (declined): its unused test escrow was taken back`
+              : `Draw ${d.request_number} (declined): its test escrow was already off the ledger; the record now says so`)
+          } catch (err) {
+            problems.push(`Draw ${d.request_number} (declined): its unused test escrow could not be taken back (${err instanceof Error ? err.message.slice(0, 100) : 'error'})`)
+          }
+        }
+      }
+    }
   } catch (err) {
     problems.push(`The daily check itself failed part-way: ${err instanceof Error ? err.message.slice(0, 200) : 'error'}`)
   }

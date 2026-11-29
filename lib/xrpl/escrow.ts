@@ -329,6 +329,34 @@ export async function finishDrawEscrow({
     await client.disconnect()
   }
 }
+
+/**
+ * Take back the test escrow of a draw that will never be released (it was
+ * declined). The ledger allows this only after the escrow's cancel date.
+ * Returns 'cancelled', 'gone' (already off the ledger) or 'not_yet'.
+ */
+export async function cancelDrawEscrow({ escrowSequence }: { escrowSequence: number }): Promise<'cancelled' | 'gone' | 'not_yet'> {
+  const wallet = getPlatformWallet()
+  const client = await getConnectedClient()
+  try {
+    try {
+      await client.request({ command: 'ledger_entry', escrow: { owner: wallet.address, seq: escrowSequence }, ledger_index: 'validated' })
+    } catch (lookupErr) {
+      if (ledgerErrorCode(lookupErr) === 'entryNotFound') return 'gone'
+      throw lookupErr
+    }
+    const { result } = await submitFresh(client, wallet, {
+      TransactionType: 'EscrowCancel', Account: wallet.address, Owner: wallet.address, OfferSequence: escrowSequence,
+    })
+    const txResult = (result.result.meta as Record<string, unknown>)?.TransactionResult
+    if (txResult === 'tesSUCCESS') return 'cancelled'
+    if (txResult === 'tecNO_PERMISSION') return 'not_yet'
+    if (txResult === 'tecNO_TARGET') return 'gone'
+    throw new Error(`EscrowCancel failed: ${String(txResult)}`)
+  } finally {
+    await client.disconnect()
+  }
+}
 // ── XLS-20 NFT Taxon Registry ─────────────────────────────────────────────────
 // Taxon 0: Loan NFTs              (lib/xrpl/nft.ts — minted at origination)
 // Taxon 1: Draw event NFTs        (mintDrawNFT below — approval/release records)

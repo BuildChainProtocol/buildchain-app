@@ -20,7 +20,13 @@ export async function POST(req: NextRequest) {
   if (!event) return NextResponse.json({ error: 'Signature not accepted' }, { status: 400 })
 
   if (event.type === 'invoice.paid') {
-    const inv = event.data.object as { id?: string; metadata?: Record<string, string>; amount_paid?: number; livemode?: boolean }
+    const inv = event.data.object as { id?: string; metadata?: Record<string, string>; amount_paid?: number; total?: number; amount_remaining?: number; livemode?: boolean }
+    // "Paid" means the whole invoice is settled. Part of it can come from a
+    // credit balance the customer holds in Stripe, so the card amount alone
+    // (amount_paid) can be less than the invoice: what must match is the
+    // invoice's total, with nothing left owing.
+    const billed = Number(inv.total ?? inv.amount_paid)
+    const fromCredit = Math.max(0, billed - Number(inv.amount_paid ?? billed))
     const bcId = inv.metadata?.bc_invoice_id
     if (inv.id && bcId) {
       const admin = serviceClient()
@@ -35,8 +41,8 @@ export async function POST(req: NextRequest) {
         await warn('Stripe reported a payment BuildChain cannot match', 'A Stripe invoice that names a BuildChain invoice was paid, but it is not the one on file for it. Nothing was marked paid. Look at it in Stripe.')
       } else if (inv.livemode === false && !onTestNetwork()) {
         await warn(`A test-mode payment was reported for invoice ${ours.number}`, 'Stripe\'s test mode reported this invoice paid. No real money moved, so it was not marked paid.')
-      } else if (Math.round(Number(ours.amount_due) * 100) !== Number(inv.amount_paid)) {
-        await warn(`Invoice ${ours.number}: Stripe collected a different amount`, `Stripe reports ${(Number(inv.amount_paid) / 100).toFixed(2)} paid against ${Number(ours.amount_due).toFixed(2)} due. It was not marked paid. Look at it in Stripe.`)
+      } else if (Math.round(Number(ours.amount_due) * 100) !== billed || Number(inv.amount_remaining ?? 0) !== 0) {
+        await warn(`Invoice ${ours.number}: Stripe settled a different amount`, `Stripe reports an invoice of ${(billed / 100).toFixed(2)} with ${(Number(inv.amount_remaining ?? 0) / 100).toFixed(2)} still owing, against ${Number(ours.amount_due).toFixed(2)} due here. It was not marked paid. Look at it in Stripe.`)
       } else if (ours.status !== 'sent') {
         // A repeat of a notice already handled says "paid" here too: that one is expected and quiet.
         const { data: same } = await admin.from('fee_invoices').select('payment_reference').eq('id', bcId).single()
@@ -48,11 +54,11 @@ export async function POST(req: NextRequest) {
       } else {
         const { data: updated, error } = await admin.from('fee_invoices').update({
           status: 'paid', paid_at: new Date().toISOString(),
-          payment_reference: `Stripe ${inv.id}${inv.livemode === false ? ' (test mode)' : ''}`,
+          payment_reference: `Stripe ${inv.id}${inv.livemode === false ? ' (test mode)' : ''}${fromCredit ? ` (${(fromCredit / 100).toFixed(2)} of it from the customer's credit balance in Stripe)` : ''}`,
         }).eq('id', bcId).eq('stripe_invoice_id', inv.id).eq('status', 'sent').select('id')
         if (error) return NextResponse.json({ error: 'Could not record the payment' }, { status: 500 })
         if (updated?.length) {
-          await warn(`Invoice ${ours.number} was paid`, `Stripe reports invoice ${ours.number} paid${inv.livemode === false ? ' (test mode: no real money)' : ''}.`)
+          await warn(`Invoice ${ours.number} was paid`, `Stripe reports invoice ${ours.number} paid${inv.livemode === false ? ' (test mode: no real money)' : ''}.${fromCredit ? ` ${(fromCredit / 100).toFixed(2)} of it came from the customer's credit balance in Stripe, the rest by payment.` : ''}`)
         }
       }
     }
