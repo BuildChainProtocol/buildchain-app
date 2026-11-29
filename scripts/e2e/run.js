@@ -224,14 +224,45 @@ function supabaseStatus() {
   return { url: j.API_URL, anon: j.ANON_KEY, service: j.SERVICE_ROLE_KEY }
 }
 
-async function sessionCookie(sb, email, password) {
+// The 6-digit code an authenticator app would show for this key, now.
+function authenticatorCode(secret) {
+  const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+  let bits = ''
+  for (const ch of secret.replace(/=+$/, '').toUpperCase()) bits += letters.indexOf(ch).toString(2).padStart(5, '0')
+  const key = Buffer.from((bits.match(/.{8}/g) || []).map(b => parseInt(b, 2)))
+  const counter = Buffer.alloc(8)
+  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000)))
+  const h = crypto.createHmac('sha1', key).update(counter).digest()
+  const at = h[19] & 15
+  return String((h.readUInt32BE(at) & 0x7fffffff) % 1000000).padStart(6, '0')
+}
+
+// Signs in the way a browser does. An admin or a lender also gives the second
+// step (set up the first time, as the site's own page does), unless
+// passwordOnly asks for a session that has not.
+const authenticatorKeys = {}         // email -> { factorId, secret }
+async function signIn(sb, email, password, { passwordOnly = false } = {}) {
   let jar = []
   const c = createServerClient(sb.url, sb.anon, {
     cookies: { getAll: () => jar, setAll: list => { for (const x of list) { jar = jar.filter(y => y.name !== x.name); if (x.value) jar.push({ name: x.name, value: x.value }) } } },
   })
-  const { error } = await c.auth.signInWithPassword({ email, password })
+  const { data, error } = await c.auth.signInWithPassword({ email, password })
   if (error) throw new Error(`sign-in failed for ${email}: ${error.message}`)
-  return jar.map(x => `${x.name}=${x.value}`).join('; ')
+  const role = data.user && data.user.user_metadata && data.user.user_metadata.role
+  if (!passwordOnly && (role === 'admin' || role === 'lender')) {
+    if (!authenticatorKeys[email]) {
+      const made = await c.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'Authenticator app' })
+      if (made.error) throw new Error(`two-step set-up failed for ${email}: ${made.error.message}`)
+      authenticatorKeys[email] = { factorId: made.data.id, secret: made.data.totp.secret }
+    }
+    const k = authenticatorKeys[email]
+    const done = await c.auth.mfa.challengeAndVerify({ factorId: k.factorId, code: authenticatorCode(k.secret) })
+    if (done.error) throw new Error(`two-step sign-in failed for ${email}: ${done.error.message}`)
+  }
+  return { client: c, cookie: () => jar.map(x => `${x.name}=${x.value}`).join('; ') }
+}
+async function sessionCookie(sb, email, password, opts) {
+  return (await signIn(sb, email, password, opts)).cookie()
 }
 
 async function startApp(env) {
@@ -1142,6 +1173,59 @@ async function main() {
       const f3 = await feeLine(d3.id)
       ok('and is released to BuildChain with the draw', (await drawNow(d3.id)).status === 'funded' && cents(await bal(gc.address)) === cents(st3.gc + 1000) && cents(await bal(feeW.address)) === cents(st3.fee + 3) && cents(f3.collected_amount) === 300,
         `fee wallet +${(await bal(feeW.address)) - st3.fee}; line ${f3.collected_amount}`)
+    }
+
+    if (want('11')) {
+      console.log('\n11. Two-step sign-in and the site\'s browser protections')
+      const half = await signIn(sb, 'lender@rig.test', password, { passwordOnly: true })
+      const viaApi = await api('GET', '/api/funding', half.cookie())
+      ok('a lender who gave only a password is refused by the API', viaApi.status === 401 && viaApi.json.code === 'two_step_required', `${viaApi.status} ${viaApi.json.code || ''}`)
+      const page = await fetch(APP + '/lender', { headers: { Cookie: half.cookie(), Connection: 'close' }, redirect: 'manual' })
+      ok('and is sent to the two-step page instead of the dashboard', page.status >= 300 && page.status < 400 && /\/auth\/mfa$/.test(page.headers.get('location') || ''), `${page.status} ${page.headers.get('location')}`)
+      const stepPage = await fetch(APP + '/auth/mfa', { headers: { Cookie: half.cookie(), Connection: 'close' }, redirect: 'manual' })
+      ok('which opens for them', stepPage.status === 200, String(stepPage.status))
+      const direct = {}
+      for (const t of ['projects', 'draw_requests', 'lenders', 'draw_payments', 'fee_accruals', 'documents']) {
+        const r = await half.client.from(t).select('id').limit(5)
+        direct[t] = r.error ? 'error' : r.data.length
+      }
+      ok('going straight to the database with that session reads nothing', Object.values(direct).every(v => v === 0 || v === 'error'), JSON.stringify(direct))
+      const write = await half.client.from('lenders').update({ phone: '000' }).eq('email', 'lender@rig.test').select('id')
+      ok('and changes nothing', !!write.error || (write.data || []).length === 0, write.error ? write.error.message : `${(write.data || []).length} rows`)
+      const own = await half.client.from('profiles').select('role').eq('email', 'lender@rig.test')
+      ok('it can still read its own role, which is how the site knows to ask for the code', !own.error && (own.data || []).some(p => p.role === 'lender'), own.error ? own.error.message : JSON.stringify(own.data))
+
+      const full = await signIn(sb, 'lender@rig.test', password)
+      const seen = await full.client.from('projects').select('id').limit(5)
+      const fullApi = await api('GET', '/api/funding', full.cookie())
+      ok('after the code, the same lender reads their loans and the API answers', !seen.error && seen.data.length > 0 && fullApi.status === 200, `${seen.error ? seen.error.message : seen.data.length + ' projects'}; api ${fullApi.status}`)
+      const builderPage = await fetch(APP + '/borrower', { headers: { Cookie: builderCookie, Connection: 'close' }, redirect: 'manual' })
+      ok('a builder, who is not required to, still signs in with a password', builderPage.status === 200, `${builderPage.status} ${builderPage.headers.get('location') || ''}`)
+
+      const anon = createClient(sb.url, sb.anon, { auth: { persistSession: false } })
+      const calls = []
+      for (const [fn, args] of [['can_see_lender', { p_lender_id: lenderUser }], ['can_see_borrower', { p_borrower_id: lenderUser }], ['is_project_party', { p_project_id: projA.id }], ['shares_project_with', { p_user: lenderUser }], ['is_project_party_path', { p_folder: 'x' }], ['two_step_ok', {}], ['end_sessions', { p_user: lenderUser }]]) {
+        const r = await anon.rpc(fn, args)
+        calls.push(`${fn}:${r.error ? 'refused' : 'ANSWERED'}`)
+      }
+      ok('the access helper functions refuse a caller who is not signed in', calls.every(c => c.endsWith('refused')), calls.join(' '))
+
+      const login = await fetch(APP + '/login', { headers: { Connection: 'close' } })
+      const hd = n => login.headers.get(n) || ''
+      ok('pages are sent with the browser protections: no framing, no outside scripts or forms, no type guessing',
+        /frame-ancestors 'none'/.test(hd('content-security-policy')) && /script-src 'self'/.test(hd('content-security-policy')) && /form-action 'self'/.test(hd('content-security-policy'))
+        && hd('x-frame-options') === 'DENY' && hd('x-content-type-options') === 'nosniff' && !!hd('referrer-policy') && !!hd('permissions-policy') && !hd('x-powered-by'),
+        `csp ${hd('content-security-policy').length} chars; frame ${hd('x-frame-options')}; powered-by "${hd('x-powered-by')}"`)
+
+      // An admin resets a lender's two-step sign-in (a lost phone).
+      const otherLender = await one(db.from('lenders').select('id, profile_id').eq('profile_id', otherLenderUser).single())
+      const byLender = await api('DELETE', `/api/lenders/${otherLender.id}/two-step`, cookie)
+      ok('a lender cannot reset anyone\'s two-step sign-in', byLender.status === 403, String(byLender.status))
+      const reset = await api('DELETE', `/api/lenders/${otherLender.id}/two-step`, adminCookie)
+      const left = await db.auth.admin.mfa.listFactors({ userId: otherLender.profile_id })
+      ok('an admin can, and the account\'s set-up is gone', reset.status === 200 && reset.json.removed === 1 && ((left.data && left.data.factors) || []).length === 0, `${reset.status} ${JSON.stringify(reset.json)}`)
+      const afterReset = await api('GET', '/api/funding', otherCookie)
+      ok('the session they had open before the reset no longer works', afterReset.status === 401, String(afterReset.status))
     }
   } finally {
     await stop()

@@ -259,6 +259,22 @@ export default function AdminLendersPage() {
     await load()
   }
 
+  async function resetTwoStep(lender: Lender) {
+    const who = lender.account_email || 'the linked account'
+    if (!window.confirm(`Reset two-step sign-in for ${who}? Do this only after confirming who is asking. They will set it up again the next time they sign in.`)) return
+    setBusy(lender.id + 'twostep')
+    try {
+      const res = await fetch(`/api/lenders/${lender.id}/two-step`, { method: 'DELETE' })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) showToast(json.error || `Two-step sign-in could not be reset (${res.status})`, false)
+      else showToast(`Two-step sign-in reset for ${who}`)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Two-step sign-in could not be reset', false)
+    } finally {
+      setBusy(null)
+    }
+  }
+
   async function unlink(lender: Lender) {
     const who = lender.account_email || 'the linked account'
     if (!window.confirm(`Unlink ${who} from ${lender.company_name}? That account will no longer see this lender's loans.`)) return
@@ -385,6 +401,10 @@ export default function AdminLendersPage() {
                           <button onClick={() => unlink(l)} disabled={busy === l.id + 'unlink'}
                             className="text-xs font-semibold hover:underline mt-1" style={{ color: '#c0392b' }}>
                             {busy === l.id + 'unlink' ? 'Unlinking…' : 'Unlink'}
+                          </button>
+                          <button onClick={() => resetTwoStep(l)} disabled={busy === l.id + 'twostep'}
+                            className="text-xs font-semibold hover:underline mt-1 ml-3" style={{ color: 'var(--bc-muted)' }}>
+                            {busy === l.id + 'twostep' ? 'Resetting…' : 'Reset two-step sign-in'}
                           </button>
                         </div>
                       ) : (

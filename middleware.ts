@@ -62,6 +62,23 @@ export async function middleware(request: NextRequest) {
     const role = profile?.role
     if (!role) return supabaseResponse
 
+    // Two-step sign-in. An admin or a lender (and anyone who has set a second
+    // step up) must have given it in this session. Until then the only page
+    // open to them is the one that asks for it, and the API answers 401. The
+    // database enforces the same rule on its own (migration 033).
+    const open = pathname.startsWith('/auth') || pathname.startsWith('/api/auth') || pathname.startsWith('/inspect')
+      || pathname === '/privacy' || pathname === '/terms' || pathname === '/wallet-setup'
+    if (!open) {
+      const { data: level } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel()
+      const required = role === 'admin' || role === 'lender' || level?.nextLevel === 'aal2'
+      if (required && level?.currentLevel !== 'aal2') {
+        if (pathname.startsWith('/api')) {
+          return NextResponse.json({ error: 'Two-step sign-in is required', code: 'two_step_required' }, { status: 401 })
+        }
+        return NextResponse.redirect(new URL('/auth/mfa', request.url))
+      }
+    }
+
     // Prevent wrong role from accessing wrong dashboard
     if (pathname.startsWith('/admin') && role !== 'admin') {
       return NextResponse.redirect(new URL(`/${role}`, request.url))
