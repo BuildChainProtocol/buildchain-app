@@ -28,7 +28,7 @@ export async function sendEmail(opts: SendEmailOptions): Promise<boolean> {
     to: Array.isArray(opts.to) ? opts.to : [opts.to],
     subject: opts.subject,
     html: opts.html,
-    ...(opts.replyTo ? { reply_to: opts.replyTo } : {}),
+    ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
   })
 
   if (error) {
