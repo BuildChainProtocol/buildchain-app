@@ -43,9 +43,12 @@ export default function AcceptPage() {
           clean()
           if (e) { setPhase('expired'); return }
         } else if (code) {
-          const { error: e } = await supabase.auth.exchangeCodeForSession(code)
+          // The browser client signs in with this code by itself as the page
+          // loads, and a code works once, so this second try normally fails.
+          // That failure is not a dead link: whether a session exists decides
+          // it, just below.
+          await supabase.auth.exchangeCodeForSession(code).catch(() => undefined)
           clean()
-          if (e) { setPhase('expired'); return }
         }
         const { data: { user } } = await supabase.auth.getUser()
         if (!user) { setPhase('expired'); return }
