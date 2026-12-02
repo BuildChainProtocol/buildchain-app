@@ -2,6 +2,7 @@ import { createClient } from '@supabase/supabase-js'
 import { NextRequest, NextResponse } from 'next/server'
 import { timingSafeEqual } from 'crypto'
 import { alertOwner } from '@/lib/alerts'
+import { noteRefusedScheduler, recordJobRun } from '@/lib/job-runs'
 
 // The daily job (see "crons" in vercel.json).
 //
@@ -39,6 +40,8 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ ok: false, at: new Date().toISOString() }, { status: 503 })
   }
   if (!isScheduler(req) || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+    // The scheduler itself, without the right secret: the job should have run.
+    if (process.env.SUPABASE_SERVICE_ROLE_KEY) await noteRefusedScheduler(req, 'daily')
     return NextResponse.json({ ok: true, at: new Date().toISOString(), reconcile: 'skipped' })
   }
 
@@ -272,6 +275,33 @@ export async function GET(req: NextRequest) {
     problems.push(`The daily check itself failed part-way: ${err instanceof Error ? err.message.slice(0, 200) : 'error'}`)
   }
 
+  // BuildChain's ledger wallet pays a small charge for every record and every
+  // release. If it runs dry, everything on the ledger stops, so say so early.
+  try {
+    const { isXrplConfigured } = await import('@/lib/xrpl/escrow')
+    if (isXrplConfigured() && Date.now() - started < 45 * 1000) {
+      const { platformWallet } = await import('@/lib/xrpl/platform-wallet')
+      const { getConnectedClient } = await import('@/lib/xrpl/client')
+      const ledger = await getConnectedClient()
+      try {
+        const address = platformWallet().address
+        const info = await ledger.request({ command: 'account_info', account: address, ledger_index: 'validated' })
+        const server = await ledger.request({ command: 'server_info' })
+        const acct = (info.result as unknown as { account_data: { Balance: string; OwnerCount?: number } }).account_data
+        const led = (server.result as unknown as { info: { validated_ledger?: { reserve_base_xrp?: number; reserve_inc_xrp?: number } } }).info.validated_ledger
+        // What the ledger keeps locked: a base amount, plus a little for each thing the wallet owns.
+        const locked = Number(led?.reserve_base_xrp ?? 1) + Number(led?.reserve_inc_xrp ?? 0.2) * Number(acct.OwnerCount ?? 0)
+        const spare = Number(acct.Balance) / 1_000_000 - locked
+        const floor = Number(process.env.PLATFORM_WALLET_MIN_XRP ?? '5') || 5
+        if (spare < floor) {
+          problems.push(`BuildChain's ledger wallet is running low: it can spend ${spare.toFixed(2)} XRP (${address}). Below about ${floor} XRP it may stop recording and releasing. Send it XRP.`)
+        }
+      } finally { await ledger.disconnect() }
+    }
+  } catch (err) {
+    console.warn('[daily] the ledger wallet\'s balance could not be read:', err instanceof Error ? err.message : err)
+  }
+
   // The count of public requests only needs the last day.
   try { await db.from('public_request_log').delete().lt('created_at', old(2 * 24 * 60)) } catch { /* tidy-up only */ }
 
@@ -283,6 +313,7 @@ export async function GET(req: NextRequest) {
       details: { fixed_automatically: fixed.length, checked_at: new Date().toISOString() },
     })
   }
+  await recordJobRun('daily', problems.length === 0, { problems: problems.length, fixed: fixed.length })
   return NextResponse.json({ ok: true, at: new Date().toISOString(), reconcile: { problems, fixed } })
 }
 

@@ -2,9 +2,12 @@ import { createClient } from '@/lib/supabase/server'
 import StatCard from '@/components/ui/StatCard'
 import { formatCurrency, getDrawProgress, timeAgo } from '@/lib/utils'
 import Link from 'next/link'
+import { overdueJobs } from '@/lib/job-runs'
 
 export default async function AdminDashboard() {
   const supabase = await createClient()
+  const { data: jobRuns } = await supabase.from('job_runs').select('job, ran_at')
+  const overdue = overdueJobs(jobRuns)
 
   // Fetch all data in parallel
   const [
@@ -37,6 +40,13 @@ export default async function AdminDashboard() {
         <h1 className="text-2xl font-bold">Platform Overview</h1>
         <p style={{ color: 'var(--bc-muted)' }} className="text-sm mt-1">BuildChain Protocol — Admin Console</p>
       </div>
+
+      {overdue.length > 0 && (
+        <div className="mb-6 p-4 rounded-lg text-sm border" style={{ background: 'rgba(231,76,60,0.1)', borderColor: 'rgba(231,76,60,0.3)', color: '#e74c3c' }}>
+          <strong>Scheduled checks are not running.</strong> {overdue.join(' ')} Until they run, a stuck draw is not retried
+          and fee invoices are not sent. Check that CRON_SECRET is set in the hosting settings.
+        </div>
+      )}
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
         <StatCard label="Active Projects" value={projects?.filter(p => p.stage === 'active').length || 0} icon="🏗" sub={`${projects?.length || 0} total`} />

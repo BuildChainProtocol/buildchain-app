@@ -19,6 +19,8 @@
 import { Wallet, decode } from 'xrpl'
 import type { Client } from 'xrpl'
 import { getConnectedClient } from './client'
+import { platformWallet } from './platform-wallet'
+import './wallet-turn'
 import { escrowConditionFor, finishDrawEscrow, isTestnet } from './escrow'
 import {
   buildLenderEscrowCreate, buildReleasePayment, countersignAndSubmit, findEscrowByCondition, finishTokenEscrow,
@@ -46,12 +48,6 @@ function assertNetworkAllowed(): void {
   if (!isTestnet() && process.env.SETTLEMENT_MAINNET_ENABLED !== 'true') {
     throw new Error('Dollar-token settlement on mainnet is switched off (SETTLEMENT_MAINNET_ENABLED is not true)')
   }
-}
-
-function platformWallet(): Wallet {
-  const seed = process.env.XRPL_WALLET_SEED
-  if (!seed) throw new Error('XRPL_WALLET_SEED is not set in environment variables')
-  return Wallet.fromSeed(seed)
 }
 
 /** BuildChain's own ledger address: the second signer on a loan account. */

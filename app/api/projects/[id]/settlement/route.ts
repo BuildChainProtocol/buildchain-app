@@ -5,7 +5,9 @@ import { getConnectedClient } from '@/lib/xrpl/client'
 import { isTestnet } from '@/lib/xrpl/escrow'
 import { buildchainAddress, settlementToken } from '@/lib/xrpl/release'
 import { FEE_TERMS_VERSION } from '@/lib/fees'
-import { issuerAllowsEscrow, setUpLoanAccount, submitAndConfirm, tokenBalance, verifyLoanAccount } from '@/lib/xrpl/settlement'
+import { issuerAllowsEscrow, setUpLoanAccount, submitWithFreshSequence, tokenBalance, verifyLoanAccount } from '@/lib/xrpl/settlement'
+import { platformWallet } from '@/lib/xrpl/platform-wallet'
+import '@/lib/xrpl/wallet-turn'
 
 // An admin chooses how a project's draws settle, and for the two-signature
 // method opens the loan's ledger account.
@@ -110,16 +112,12 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
         if (method === 'two_signature' && !loanAccount) {
           // A new account whose key is used only to set it up and is never stored:
           // once its master key is disabled, only the two signers together control it.
-          const seed = process.env.XRPL_WALLET_SEED
-          if (!seed) throw new Error('XRPL_WALLET_SEED is not set in environment variables')
-          const platform = Wallet.fromSeed(seed)
+          const platform = platformWallet()
           const loan = Wallet.generate()
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const fund: any = await client.autofill({
+          await submitWithFreshSequence(client, platform, {
             TransactionType: 'Payment', Account: platform.address, Destination: loan.address,
             Amount: xrpToDrops(process.env.LOAN_ACCOUNT_RESERVE_XRP ?? '25'),
           })
-          await submitAndConfirm(client, platform.sign(fund).tx_blob)
           await setUpLoanAccount(client, loan, {
             lender: lenderWallet, buildchain: platform.address, token,
             // One slot per payee per draw: a loan with several subs uses them quickly.

@@ -23,6 +23,9 @@
 
 import { Wallet } from 'xrpl'
 import { getConnectedClient } from './client'
+import { platformWallet } from './platform-wallet'
+import { submitWithFreshSequence } from './settlement'
+import './wallet-turn'
 import { nftUriHex, networkLabel } from './nft-uri'
 
 // Ripple epoch offset
@@ -33,9 +36,7 @@ function toRippleTime(unixMs: number): number {
 }
 
 function getPlatformWallet(): Wallet {
-  const seed = process.env.XRPL_WALLET_SEED
-  if (!seed) throw new Error('XRPL_WALLET_SEED is not set')
-  return Wallet.fromSeed(seed)
+  return platformWallet()
 }
 
 /**
@@ -118,11 +119,11 @@ export async function mintLoanNFT({
       NFTokenTaxon: 0, // BuildChain loan taxon (distinct from draw taxon = 1)
     }
 
-    const prepared = await client.autofill(txTemplate)
-    const { tx_blob, hash } = wallet.sign(prepared)
-    const result = await client.submitAndWait(tx_blob)
+    // Takes the wallet's turn, and is built again if its number was taken.
+    const sent = await submitWithFreshSequence(client, wallet, txTemplate)
+    const hash = sent.hash
 
-    const meta = result.result.meta as Record<string, unknown>
+    const meta = sent.meta as Record<string, unknown>
     const txResult = meta?.TransactionResult
     if (txResult !== 'tesSUCCESS') {
       throw new Error(`NFTokenMint failed: ${String(txResult)}`)
@@ -163,11 +164,11 @@ export async function completeLoanNFT({
       NFTokenID: nftTokenId,
     }
 
-    const prepared = await client.autofill(txTemplate)
-    const { tx_blob, hash } = wallet.sign(prepared)
-    const result = await client.submitAndWait(tx_blob)
+    // Takes the wallet's turn, and is built again if its number was taken.
+    const sent = await submitWithFreshSequence(client, wallet, txTemplate)
+    const hash = sent.hash
 
-    const meta = result.result.meta as Record<string, unknown>
+    const meta = sent.meta as Record<string, unknown>
     const txResult = meta?.TransactionResult
     if (txResult !== 'tesSUCCESS') {
       throw new Error(`NFTokenBurn failed: ${String(txResult)}`)

@@ -27,7 +27,7 @@
  * release routes do not call this file yet.
  */
 
-import { decode, hashes, multisign } from 'xrpl'
+import { decode, encode, hashes, multisign } from 'xrpl'
 import type { Client, Wallet } from 'xrpl'
 
 const RIPPLE_EPOCH = 946684800
@@ -133,15 +133,40 @@ export async function findTicketUse(client: Client, account: string, ticketSeque
   throw new Error('The loan account has too long a history to search in one go')
 }
 
-/** Submit a signed blob and wait until it is in a validated ledger. */
-export async function submitAndConfirm(client: Client, txBlob: string): Promise<{ hash: string; result: string; meta: Tx }> {
+/**
+ * A wallet's turn to send (see lib/xrpl/wallet-turn.ts). `next` is the number
+ * the run before left behind, when it is fresh. `done` gives the turn back:
+ * `used` leaves a number for the next run, `clear` forgets the one there.
+ */
+export type WalletTurn = { next: number | null; done: (o?: { used?: number; clear?: boolean }) => Promise<void> }
+type WalletQueue = (address: string) => Promise<WalletTurn | null>
+let walletQueue: WalletQueue | null = null
+/** Switched on by the app (lib/xrpl/wallet-turn.ts). Without it nothing here touches a database. */
+export function setWalletQueue(q: WalletQueue | null): void { walletQueue = q }
+async function takeTurn(address: string): Promise<WalletTurn | null> {
+  if (!walletQueue) return null
+  try { return await walletQueue(address) } catch { return null }
+}
+
+/**
+ * Submit a signed blob. Answers its hash once a ledger server has taken it;
+ * throws if it was refused. With `allowHeld`, "an earlier number is missing"
+ * counts as taken: the server keeps the transaction and applies it when the
+ * earlier one arrives.
+ */
+export async function submitOnly(client: Client, txBlob: string, o: { allowHeld?: boolean } = {}): Promise<{ hash: string; held: boolean }> {
   const sub = await client.request({ command: 'submit', tx_blob: txBlob })
   const r = sub.result as unknown as { engine_result: string; engine_result_message?: string; tx_json: { hash: string } }
   const first = r.engine_result
-  if (!(first === 'tesSUCCESS' || first === 'terQUEUED' || first.startsWith('tec'))) {
+  const held = !!o.allowHeld && first === 'terPRE_SEQ'
+  if (!(held || first === 'tesSUCCESS' || first === 'terQUEUED' || first.startsWith('tec'))) {
     throw new Error(`${first}: ${r.engine_result_message ?? 'transaction was not accepted'}`)
   }
-  const hash = r.tx_json.hash
+  return { hash: r.tx_json.hash, held }
+}
+
+/** Wait until a submitted transaction is in a validated ledger. */
+export async function confirmValidated(client: Client, hash: string): Promise<{ hash: string; result: string; meta: Tx }> {
   // The ledger closes every few seconds. 24 seconds is several closes; past
   // that the caller decides from the ledger's history, never by waiting on.
   for (let i = 0; i < 16; i++) {
@@ -163,29 +188,55 @@ export async function submitAndConfirm(client: Client, txBlob: string): Promise<
   throw new Error(`Transaction ${hash} was not validated in time`)
 }
 
+/** Submit a signed blob and wait until it is in a validated ledger. */
+export async function submitAndConfirm(client: Client, txBlob: string): Promise<{ hash: string; result: string; meta: Tx }> {
+  const { hash } = await submitOnly(client, txBlob)
+  return confirmValidated(client, hash)
+}
+
 /**
  * Sign, submit and confirm a transaction that uses the wallet's own sequence
- * number. If another transaction from the same wallet took that number in
- * the same moment, this one was refused and can never apply: it is built
- * again with the next number and sent again. `onSigned` is told each
- * attempt's hash before it is submitted.
+ * number.
+ *
+ * The wallet's turn is held from reading the number until the transaction is
+ * submitted, so two runs in the same moment do not pick the same number (see
+ * lib/xrpl/wallet-turn.ts). The turn is given back before the wait for the
+ * ledger's confirmation.
+ *
+ * If, even so, another transaction from the same wallet took that number,
+ * this one was refused and can never apply: it is built again with the next
+ * number and sent again. `onSigned` is told each attempt's hash before it is
+ * submitted.
  */
 export async function submitWithFreshSequence(client: Client, wallet: Wallet, tx: Tx, onSigned?: (hash: string) => Promise<void>): Promise<{ hash: string; meta: Tx; sequence: number }> {
   for (let attempt = 0; ; attempt++) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const prepared = await client.autofill(tx as any)
-    const signed = wallet.sign(prepared)
-    if (onSigned) await onSigned(signed.hash)
+    const turn = await takeTurn(wallet.address)
+    let hash = ''
+    let sequence = 0
     try {
-      const done = await submitAndConfirm(client, signed.tx_blob)
-      return { hash: done.hash, meta: done.meta, sequence: Number((prepared as unknown as Tx).Sequence) }
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const prepared = await client.autofill(tx as any) as any
+      // The number the run before left behind is ahead of what this server
+      // has heard only when that run's transaction is still on its way.
+      const hinted = turn?.next != null && tx.Sequence == null && tx.TicketSequence == null && turn.next > Number(prepared.Sequence)
+      if (hinted) prepared.Sequence = turn!.next
+      const signed = wallet.sign(prepared)
+      if (onSigned) await onSigned(signed.hash)
+      sequence = Number(prepared.Sequence)
+      const sent = await submitOnly(client, signed.tx_blob, { allowHeld: hinted })
+      hash = sent.hash
+      // Held for a missing earlier number: do not build on it.
+      await turn?.done(sent.held ? { clear: true } : { used: sequence + 1 })
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
+      await turn?.done({ clear: /^(tefPAST_SEQ|terPRE_SEQ)/.test(message) })
       // (Only "sequence already used": a transaction held for a missing earlier
       // one may still apply, and must not be sent a second time.)
       if (attempt < 4 && /^tefPAST_SEQ/.test(message)) { await new Promise(res => setTimeout(res, 900 + attempt * 600)); continue }
       throw err
     }
+    const done = await confirmValidated(client, hash)
+    return { hash: done.hash, meta: done.meta, sequence }
   }
 }
 
@@ -577,6 +628,27 @@ export class SlotUsedUp extends Error {
 }
 
 /**
+ * Is the validated transaction `hash` exactly the transaction `tx`, whoever
+ * signed it? Both are compared with their signatures taken off. A failed read
+ * throws: the caller must not guess.
+ */
+async function sameUnsigned(client: Client, hash: string, tx: Tx): Promise<boolean> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const res = await client.request({ command: 'tx', transaction: hash, binary: true } as any)
+  const r = res.result as unknown as { tx_blob?: string; tx?: string }
+  const blob = r.tx_blob ?? r.tx
+  if (typeof blob !== 'string') throw new Error('The ledger did not return the transaction that used this release slot')
+  const onLedger = decode(blob) as Tx
+  delete onLedger.Signers
+  delete onLedger.TxnSignature
+  const mine: Tx = { ...tx }
+  delete mine.Signers
+  delete mine.TxnSignature
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return encode(onLedger as any) === encode(mine as any)
+}
+
+/**
  * BuildChain's half of a release: add its signature to the payment the
  * lender already signed and submit both. Called only when both draw
  * conditions are recorded.
@@ -609,6 +681,11 @@ export async function countersignAndSubmit(client: Client, buildchain: Wallet, l
         const used = await findTicketUse(client, account, ticket)
         if (used) {
           if (used.hash === hash && used.result === 'tesSUCCESS') return { hash }
+          // A different hash is not always a different payment. BuildChain's
+          // signing key can be replaced; a payment countersigned with the key
+          // before is the same payment under another hash. It is recognised by
+          // what it pays, and recorded under the hash the ledger has.
+          if (used.hash !== hash && used.result === 'tesSUCCESS' && await sameUnsigned(client, used.hash, tx)) return { hash: used.hash }
           // Another transaction used the slot, or this one reached the ledger
           // and failed there: this signature can never pay.
           throw new SlotUsedUp(used.hash === hash ? used.result : 'the slot was used by another transaction')

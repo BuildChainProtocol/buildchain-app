@@ -261,6 +261,16 @@ export async function PATCH(request: NextRequest, ctx: { params: Promise<{ id: s
     // their own wallet (see /api/draws/[id]/sign). Approval only records that.
     const tokenSettled = isTokenMethod((draw.projects as any)?.settlement_method)
     if (tokenSettled && (draw as any).settlement_state !== 'locked') {
+      // Every payee signed for and only BuildChain's fee left: say that, so the
+      // lender knows which request is still waiting in their wallet.
+      const { data: pays } = await admin.from('draw_payments').select('kind, status').eq('draw_request_id', params.id)
+      const waiting = ((pays ?? []) as any[]).filter(p => p.status === 'pending' || p.status === 'awaiting_signature')
+      if (waiting.length && waiting.every(p => p.kind === 'protocol_fee')) {
+        return NextResponse.json(
+          { error: 'Every payee on this draw is signed for. The protocol fee for it is not: open the draw and sign the fee request, then approve.', code: 'fee_signature_needed' },
+          { status: 409 }
+        )
+      }
       return NextResponse.json(
         { error: 'The lender signs this draw in their wallet before it can be approved', code: 'signature_needed' },
         { status: 409 }

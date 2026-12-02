@@ -115,13 +115,13 @@ export default async function LoginPage({
             className="mt-6 pt-6 border-t text-center text-sm"
             style={{ borderColor: 'var(--bc-border)', color: 'var(--bc-muted)' }}
           >
-            Don&apos;t have an account?{' '}
+            Accounts are opened by invitation.{' '}
             <Link
               href="/signup"
               style={{ color: 'var(--bc-gold)' }}
               className="font-semibold hover:underline"
             >
-              Sign up
+              Ask for one
             </Link>
           </div>
         </div>

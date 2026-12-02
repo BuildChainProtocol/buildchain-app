@@ -3,6 +3,8 @@ import { Wallet, xrpToDrops } from 'xrpl'
 import type { Client, EscrowCreate, EscrowFinish } from 'xrpl'
 import { getConnectedClient } from './client'
 import { findEscrowFinish, ledgerErrorCode } from './settlement'
+import { escrowConditionSecret, platformWallet } from './platform-wallet'
+import { takeWalletTurn } from './wallet-turn'
 import { nftUriHex, networkLabel } from './nft-uri'
 
 // ── Settlement currency ───────────────────────────────────────────────────────
@@ -45,12 +47,10 @@ function assertNetworkAllowed(): void {
 // A time-only escrow can be finished by ANY account once FinishAfter passes.
 // Each draw's escrow therefore also carries a PREIMAGE-SHA-256 crypto-condition
 // whose fulfillment only BuildChain's server can produce. The 32-byte preimage
-// is derived from the platform wallet seed and the draw id, so nothing extra
-// is stored and it can always be re-derived at release time.
+// is derived from a server-held secret (see platform-wallet.ts) and the draw
+// id, so nothing extra is stored and it can always be re-derived at release time.
 function escrowPreimage(drawRequestId: string): Buffer {
-  const seed = process.env.XRPL_WALLET_SEED
-  if (!seed) throw new Error('XRPL_WALLET_SEED is not set in environment variables')
-  return createHmac('sha256', seed).update(`buildchain:escrow-condition:${drawRequestId}`).digest()
+  return createHmac('sha256', escrowConditionSecret()).update(`buildchain:escrow-condition:${drawRequestId}`).digest()
 }
 
 /** DER-encoded PREIMAGE-SHA-256 condition and fulfillment (uppercase hex). */
@@ -77,9 +77,7 @@ function toRippleTime(unixMs: number): number {
 }
 
 function getPlatformWallet(): Wallet {
-  const seed = process.env.XRPL_WALLET_SEED
-  if (!seed) throw new Error('XRPL_WALLET_SEED is not set in environment variables')
-  return Wallet.fromSeed(seed)
+  return platformWallet()
 }
 
 function getDestinationAddress(): string {
@@ -110,14 +108,32 @@ function getDestinationAddress(): string {
 async function submitFresh(client: Client, wallet: Wallet, txTemplate: any): Promise<{ prepared: any; hash: string; result: { result: { meta: Record<string, unknown> } } }> {
   const pause = (ms: number) => new Promise(res => setTimeout(res, ms))
   for (let attempt = 0; attempt < 5; attempt++) {
-    const prepared = await client.autofill(txTemplate)
-    prepared.LastLedgerSequence = (await client.getLedgerIndex()) + 8
-    const { tx_blob, hash } = wallet.sign(prepared)
-    const sub = await client.request({ command: 'submit', tx_blob })
-    const r = sub.result as unknown as { engine_result: string; engine_result_message?: string }
-    if (r.engine_result === 'tefPAST_SEQ') { await pause(900 + attempt * 600); continue }
-    if (!(r.engine_result === 'tesSUCCESS' || r.engine_result === 'terQUEUED' || r.engine_result.startsWith('tec'))) {
-      throw new Error(`${r.engine_result}: ${r.engine_result_message ?? 'transaction was not accepted'}`)
+    // The wallet's turn is held from reading its next number until the
+    // transaction is submitted, and given back before the wait below.
+    const turn = await takeWalletTurn(wallet.address)
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let prepared: any
+    let hash = ''
+    try {
+      prepared = await client.autofill(txTemplate)
+      const hinted = turn?.next != null && turn.next > Number(prepared.Sequence)
+      if (hinted) prepared.Sequence = turn!.next
+      prepared.LastLedgerSequence = (await client.getLedgerIndex()) + 8
+      const signed = wallet.sign(prepared)
+      hash = signed.hash
+      const sub = await client.request({ command: 'submit', tx_blob: signed.tx_blob })
+      const r = sub.result as unknown as { engine_result: string; engine_result_message?: string }
+      if (r.engine_result === 'tefPAST_SEQ') { await turn?.done({ clear: true }); await pause(900 + attempt * 600); continue }
+      // "An earlier number is missing" after using the number left behind: the
+      // server keeps this transaction and applies it when the earlier one arrives.
+      const held = hinted && r.engine_result === 'terPRE_SEQ'
+      if (!(held || r.engine_result === 'tesSUCCESS' || r.engine_result === 'terQUEUED' || r.engine_result.startsWith('tec'))) {
+        await turn?.done({ clear: r.engine_result === 'terPRE_SEQ' })
+        throw new Error(`${r.engine_result}: ${r.engine_result_message ?? 'transaction was not accepted'}`)
+      }
+      await turn?.done(held ? { clear: true } : { used: Number(prepared.Sequence) + 1 })
+    } finally {
+      await turn?.done()
     }
     for (let i = 0; i < 40; i++) {
       await pause(1500)

@@ -6,6 +6,8 @@ import { Wallet, xrpToDrops } from 'xrpl'
 import { COMMITTED_STATUSES, loanCommitments } from '@/lib/loan-commitments'
 import { cancelSignRequest, createSignRequest, getSignResult, isXamanConfigured } from '@/lib/xaman'
 import { getConnectedClient } from '@/lib/xrpl/client'
+import { platformWallet } from '@/lib/xrpl/platform-wallet'
+import '@/lib/xrpl/wallet-turn'
 import { isTokenMethod, settlementToken } from '@/lib/xrpl/release'
 import {
   buildAddSlots, buildDeposit, buildEscrowCancel, buildRefundPayment, buildVoidTicket, countersignAndSubmit,
@@ -441,14 +443,14 @@ async function finish(supabase: any, requestId: string, quick = false) {
           const needed = base + inc * (Number(acct.OwnerCount) + adding) + 1 - Number(acct.Balance) / 1_000_000
           if (needed > 0 && !alreadyAdded) {
             if (needed > 50) return close('failed', { error: 'The loan account needs more XRP for new slots than BuildChain tops up automatically. Nothing was changed.' })
-            const platform = Wallet.fromSeed(seed)
+            const platform = platformWallet()
             await submitWithFreshSequence(client, platform, {
               TransactionType: 'Payment', Account: platform.address, Destination: loanAccount,
               Amount: xrpToDrops(needed.toFixed(6)),
             })
           }
         }
-        hash = (await countersignAndSubmit(client, Wallet.fromSeed(seed), result.hex)).hash
+        hash = (await countersignAndSubmit(client, platformWallet(), result.hex)).hash
       } finally { await client.disconnect() }
     }
 

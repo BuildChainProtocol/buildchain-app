@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { timingSafeEqual } from 'crypto'
 import { serviceClient } from '@/lib/supabase/service'
 import { alertOwner } from '@/lib/alerts'
+import { noteRefusedScheduler, recordJobRun } from '@/lib/job-runs'
 import { runBilling } from '@/lib/billing'
 
 // The daily billing job (see "crons" in vercel.json). Nobody has to press
@@ -25,6 +26,8 @@ function isScheduler(req: NextRequest): boolean {
 
 export async function GET(req: NextRequest) {
   if (!isScheduler(req) || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+    // The scheduler itself, without the right secret: the job should have run.
+    if (process.env.SUPABASE_SERVICE_ROLE_KEY) await noteRefusedScheduler(req, 'billing')
     return NextResponse.json({ ok: true, at: new Date().toISOString(), billing: 'skipped' })
   }
   let problems: string[] = []
@@ -44,6 +47,7 @@ export async function GET(req: NextRequest) {
       details: { done_automatically: done.length, checked_at: new Date().toISOString() },
     })
   }
+  await recordJobRun('billing', problems.length === 0, { problems: problems.length, done: done.length })
   return NextResponse.json({ ok: true, at: new Date().toISOString(), billing: { problems, done } })
 }
 

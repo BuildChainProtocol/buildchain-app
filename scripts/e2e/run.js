@@ -38,11 +38,12 @@ try {
   execFileSync(process.execPath, [
     path.join(root, 'node_modules', 'typescript', 'bin', 'tsc'),
     path.join(root, 'lib', 'xrpl', 'settlement.ts'),
-    '--outDir', out, '--module', 'commonjs', '--target', 'es2020',
+    path.join(root, 'lib', 'xrpl', 'wallet-turn.ts'),
+    '--outDir', out, '--rootDir', path.join(root, 'lib'), '--module', 'commonjs', '--target', 'es2020',
     '--skipLibCheck', '--esModuleInterop', '--moduleResolution', 'node',
   ], { stdio: 'pipe' })
 } catch (e) { /* type complaints do not stop the emit */ }
-const S = require(path.join(out, 'settlement.js'))
+const S = require(path.join(out, 'xrpl', 'settlement.js'))
 const { Client, Wallet, xrpToDrops } = require('xrpl')
 const { createClient } = require('@supabase/supabase-js')
 const { createServerClient } = require('@supabase/ssr')
@@ -310,6 +311,16 @@ async function main() {
     await ledgerSend(bank, { TransactionType: 'Payment', Account: bank.address, Destination: made[n].address, Amount: xrpToDrops(String(need[n] || 5)) })
   }
   const { issuer, lender, bc, gc, sub1, sub2, sub3, loan, feeW } = made
+  // --regular-key: BuildChain's wallet keeps its own key offline and the app is
+  // given a second, replaceable key for it (and a separate secret for escrow
+  // conditions). Without the flag the app holds the wallet's own key, as the
+  // live site does today.
+  const regularKey = process.argv.includes('--regular-key') ? Wallet.generate() : null
+  const conditionSecret = regularKey ? 'rig-condition-' + crypto.randomBytes(16).toString('hex') : bc.seed
+  if (regularKey) {
+    await ledgerSend(bc, { TransactionType: 'SetRegularKey', Account: bc.address, RegularKey: regularKey.address })
+    console.log('BuildChain\'s wallet has a replaceable key; the app is given only that key.')
+  }
   const token = { currency: 'RLUSD', issuer: issuer.address }
   const trust = w => ledgerSend(w, { TransactionType: 'TrustSet', Account: w.address, LimitAmount: { currency: S.currencyCode('RLUSD'), issuer: issuer.address, value: '1000000000' } })
   await ledgerSend(issuer, { TransactionType: 'AccountSet', Account: issuer.address, SetFlag: 8 })
@@ -374,7 +385,9 @@ async function main() {
   console.log('Starting the app against the test database (first start compiles; a minute or two)…')
   const app = await startApp({
     NEXT_PUBLIC_SUPABASE_URL: sb.url, NEXT_PUBLIC_SUPABASE_ANON_KEY: sb.anon, SUPABASE_SERVICE_ROLE_KEY: sb.service,
-    NEXT_PUBLIC_APP_URL: APP, XRPL_NETWORK: TESTNET, XRPL_WALLET_SEED: bc.seed, XRPL_DEFAULT_DESTINATION: gc.address,
+    NEXT_PUBLIC_APP_URL: APP, XRPL_NETWORK: TESTNET, XRPL_WALLET_SEED: regularKey ? regularKey.seed : bc.seed, XRPL_DEFAULT_DESTINATION: gc.address,
+    ...(regularKey ? { XRPL_WALLET_ADDRESS: bc.address, ESCROW_CONDITION_SECRET: conditionSecret } : {}),
+    PLATFORM_WALLET_MIN_XRP: '0.5',   // the rig's wallet is small; scenario 15 runs it down past this
     SETTLEMENT_TOKEN_ISSUER: issuer.address, SETTLEMENT_TOKEN_CURRENCY: 'RLUSD',
     XAMAN_API_KEY: 'rig', XAMAN_API_SECRET: 'rig', XAMAN_API_BASE: `http://127.0.0.1:${XAMAN_PORT}`,
     CRON_SECRET, VERCEL: '',
@@ -818,7 +831,7 @@ async function main() {
       // (a run died while writing it, so its 90-second claim is still held)
       await db.from('draw_requests').update({ lien_waiver: true, lien_waiver_confirmed_at: new Date().toISOString(), lien_waiver_nft_minted_at: new Date().toISOString() }).eq('id', lost)
       // ...and the escrow is finished on the ledger without the app knowing.
-      const preimage = crypto.createHmac('sha256', bc.seed).update(`buildchain:escrow-condition:${lost}`).digest()
+      const preimage = crypto.createHmac('sha256', conditionSecret).update(`buildchain:escrow-condition:${lost}`).digest()
       const fingerprint = crypto.createHash('sha256').update(preimage).digest('hex')
       await sleep(Math.max(0, new Date(ld.escrow_finish_after).getTime() + 12000 - Date.now()))
       const gcL = await xrp(gc.address), drawnL = await drawn(projP.id)
@@ -1226,6 +1239,208 @@ async function main() {
       ok('an admin can, and the account\'s set-up is gone', reset.status === 200 && reset.json.removed === 1 && ((left.data && left.data.factors) || []).length === 0, `${reset.status} ${JSON.stringify(reset.json)}`)
       const afterReset = await api('GET', '/api/funding', otherCookie)
       ok('the session they had open before the reset no longer works', afterReset.status === 401, String(afterReset.status))
+    }
+
+    // ── 12. The lender signs for the payees and refuses the fee ───────────────
+    if (want('12')) {
+      console.log('\n12. The lender signs for the payee and refuses the fee: the draw waits for the fee, and nobody is paid without it')
+      const version = /FEE_TERMS_VERSION = '([^']+)'/.exec(fs.readFileSync(path.join(root, 'lib', 'fees.ts'), 'utf8'))[1]
+      const nowIso = new Date().toISOString()
+      // The lender has accepted the terms and has had its free draw.
+      let used = (await one(db.from('lenders').select('first_free_draw_id').eq('id', lenderRow.id).single())).first_free_draw_id
+      if (!used) {
+        used = (await one(db.from('draw_requests').insert({ project_id: projB.id, amount: 1, net_amount: 1, status: 'funded', funded_at: nowIso, release_announced_at: nowIso,
+          settlement_method: 'two_signature', settlement_amount: 1, submitted_by: borrowerUser }).select().single())).id
+      }
+      await one(db.from('lenders').update({ fee_terms_version: version, fee_terms_accepted_at: nowIso, first_free_draw_id: used }).eq('id', lenderRow.id).select())
+      const d = await newDraw(projB, [{ sub_name: 'Rig Builders', wallet: gc.address, amount: 4000, bb_pay_app_id: 920 }])
+      const st = { fee: await bal(feeW.address), gc: await bal(gc.address), loan: await bal(loan.address), drawn: await drawn(projB.id) }
+      // Sign what is for a payee; say no to what is for BuildChain's fee wallet.
+      let refused = 0, signedFor = 0
+      let last = await atOnce(2, () => api('POST', `/api/draws/${d.id}/sign`, cookie))
+      for (let i = 0; i < 40 && !refused; i++) {
+        const open = openPayloads()
+        if (open.length === 1) {
+          if (JSON.stringify(open[0].txjson).includes(feeW.address)) { open[0].meta.resolved = true; open[0].meta.signed = false; refused++ }
+          else { await signOnPhone(open[0], lender); signedFor++ }
+        }
+        last = await atOnce(2, () => api('GET', `/api/draws/${d.id}/sign`, cookie))
+        const states = last.map(r => r.json.state)
+        if (!refused && states.every(s => s === 'none' || s === 'problem' || s === 'expired' || s === 'rejected')) {
+          last = await atOnce(2, () => api('POST', `/api/draws/${d.id}/sign`, cookie))
+          if (last.every(r => r.status >= 400)) break
+        }
+        await sleep(600)
+      }
+      let r = await rows(d.id)
+      const payeeRow = () => r.find(x => x.kind === 'payee') || {}
+      const feeRow = () => r.find(x => x.kind === 'protocol_fee') || {}
+      ok('the lender signed for the payee and said no to the fee request',
+        signedFor === 1 && refused === 1 && payeeRow().status === 'locked' && ['pending', 'awaiting_signature'].includes(feeRow().status) && cents(feeRow().amount) === 1200,
+        `payee ${payeeRow().status}; fee ${feeRow().amount} ${feeRow().status}; sign said ${last.map(x => x.json.state).join(',')}`)
+
+      // The lender tries to approve without the fee.
+      const tryApprove = await api('PATCH', `/api/draws/${d.id}`, cookie, { status: 'approved' })
+      let dn = await drawNow(d.id)
+      ok('the draw cannot be approved while the fee is unsigned, and the lender is told the fee is what is missing',
+        tryApprove.status === 409 && tryApprove.json.code === 'fee_signature_needed' && /protocol fee/.test(tryApprove.json.error || '') && dn.status === 'submitted',
+        `${tryApprove.status} ${tryApprove.json.code}; draw ${dn.status}`)
+
+      // Time alone does not get round it: a day later the draw is where it was.
+      await one(db.from('draw_payments').update({ updated_at: new Date(Date.now() - 25 * 3600 * 1000).toISOString() }).eq('draw_request_id', d.id).select())
+      await cron()
+      await meetConditions(d)
+      await check(d.id)
+      dn = await drawNow(d.id); r = await rows(d.id)
+      ok('a day later nothing has moved: the payee is not paid, no fee is taken, the payee\'s signature still stands',
+        dn.status === 'submitted' && payeeRow().status === 'locked' && ['pending', 'awaiting_signature'].includes(feeRow().status)
+        && cents(await bal(gc.address)) === cents(st.gc) && cents(await bal(feeW.address)) === cents(st.fee) && cents(await bal(loan.address)) === cents(st.loan),
+        `${dn.status}; payee ${payeeRow().status}; fee ${feeRow().status}`)
+      ok('Building Block has not been told anything was paid', told(d.id, 'escrow_released').length === 0 && told(d.id, 'payment_confirmed').length === 0)
+
+      // The lender signs the fee after all: only the fee is asked for.
+      const s2 = await signDraw(d.id)
+      r = await rows(d.id)
+      ok('opening the draw again asks only for the fee, not for the payee a second time', s2.asked === 1 && feeRow().status === 'locked' && payeeRow().status === 'locked' && (await drawNow(d.id)).settlement_state === 'locked', `${s2.asked} requests; fee ${feeRow().status}`)
+      const approve = await api('PATCH', `/api/draws/${d.id}`, cookie, { status: 'approved' })
+      await check(d.id)
+      for (let i = 0; i < 20 && (await drawNow(d.id)).status !== 'funded'; i++) { await sleep(3000); await check(d.id) }
+      for (let i = 0; i < 10 && !(await drawNow(d.id)).release_announced_at; i++) await sleep(1500)
+      dn = await drawNow(d.id); r = await rows(d.id)
+      ok('the draw is then approved and released: the payee is paid in full and the fee is taken, each once',
+        approve.status === 200 && dn.status === 'funded' && cents(await bal(gc.address)) === cents(st.gc + 4000) && cents(await bal(feeW.address)) === cents(st.fee + 12) && cents(await bal(loan.address)) === cents(st.loan - 4012),
+        `${approve.status}; ${dn.status}; gc +${(await bal(gc.address)) - st.gc}; fee wallet +${(await bal(feeW.address)) - st.fee}; loan ${(await bal(loan.address)) - st.loan}`)
+      const line = (await one(db.from('fee_accruals').select('*').eq('draw_request_id', d.id).is('payment_id', null)))[0] || {}
+      ok('the fee line records it as taken, and the loan counts only what the payee was paid',
+        line.waived === false && cents(line.fee_amount) === 1200 && cents(line.collected_amount) === 1200 && !!line.collected_at && cents(await drawn(projB.id)) === cents(st.drawn + 4000),
+        JSON.stringify([line.fee_amount, line.collected_amount, (await drawn(projB.id)) - st.drawn]))
+      const rel = told(d.id, 'escrow_released')
+      ok('Building Block is told the payee was paid, once, and nothing about the fee',
+        rel.length === 1 && rel[0].payments.length === 1 && cents(rel[0].released_amount) === 400000 && told(d.id, 'payment_confirmed').length === 1, rel[0] && JSON.stringify(rel[0].payments.map(x => x.sub_name)))
+    }
+
+    // ── 13. BuildChain's ledger wallet takes turns ─────────────────────────────
+    if (want('13')) {
+      console.log('\n13. BuildChain\'s ledger wallet takes turns: one transaction at a time, however many runs want it')
+      process.env.NEXT_PUBLIC_SUPABASE_URL = sb.url
+      process.env.SUPABASE_SERVICE_ROLE_KEY = sb.service
+      const Turn = require(path.join(out, 'xrpl', 'wallet-turn.js'))     // the app's own queue code; loading it switches the queue on
+      const w = 'rRigTurn' + crypto.randomBytes(8).toString('hex')
+      const a = await Turn.takeWalletTurn(w)
+      let secondAt = 0
+      const second = Turn.takeWalletTurn(w).then(x => { secondAt = Date.now(); return x })
+      await sleep(1500)
+      ok('a run takes the wallet\'s turn, and a second run waits while it is held', !!a && a.next === null && secondAt === 0, `first ${a ? 'has it' : 'refused'}; second ${secondAt ? 'did not wait' : 'waiting'}`)
+      await a.done({ used: 77 })
+      const b = await second
+      ok('when the first gives it back the second has it, with the number the first left behind', !!b && b.next === 77, b ? String(b.next) : 'no turn')
+      await b.done({ clear: true })
+      const c = await Turn.takeWalletTurn(w)
+      ok('a number that turned out wrong is forgotten, not handed on', !!c && c.next === null, c ? String(c.next) : 'no turn')
+      // A run that died never gives the turn back; its time runs out.
+      await one(db.from('wallet_turns').update({ held_until: new Date(Date.now() - 1000).toISOString() }).eq('wallet', w).select())
+      const e = await Turn.takeWalletTurn(w)
+      ok('a run that died does not hold the wallet for ever', !!e)
+      if (e) await e.done()
+      const anon = createClient(sb.url, sb.anon, { auth: { persistSession: false } })
+      const sneak = await anon.rpc('take_wallet_turn', { p_wallet: w, p_holder: crypto.randomUUID(), p_seconds: 60 })
+      const peek = await anon.from('wallet_turns').select('wallet')
+      ok('nobody but the server can take a turn or read the queue', !!sneak.error && (!!peek.error || (peek.data || []).length === 0), `${sneak.error && sneak.error.code} / ${peek.error ? peek.error.code : (peek.data || []).length + ' rows'}`)
+
+      // Six transactions from one wallet in the same moment.
+      const built = []
+      const burst = await Promise.allSettled(Array.from({ length: 6 }, () =>
+        S.submitWithFreshSequence(client, bank, { TransactionType: 'Payment', Account: bank.address, Destination: gc.address, Amount: '10' }, async h => { built.push(h) })))
+      const nums = burst.filter(x => x.status === 'fulfilled').map(x => x.value.sequence).sort((x, y) => x - y)
+      ok('six transactions sent from one wallet in the same moment all enter the ledger, each built once, with six numbers in a row',
+        nums.length === 6 && built.length === 6 && new Set(nums).size === 6 && nums[5] - nums[0] === 5,
+        `${nums.length} entered; built ${built.length} times; numbers ${nums.join(',')}; ${burst.filter(x => x.status === 'rejected').map(x => String(x.reason && x.reason.message).slice(0, 80)).join(' | ')}`)
+    }
+
+    // ── 14. Accounts are by invitation ────────────────────────────────────────
+    if (want('14')) {
+      console.log('\n14. Someone makes an account for themselves, asking to be a lender')
+      const anon = createClient(sb.url, sb.anon, { auth: { persistSession: false } })
+      await one(db.from('lenders').insert({ company_name: 'Claimed Bank', email: 'walk-in@rig.test' }).select().single())
+      const su = await anon.auth.signUp({ email: 'walk-in@rig.test', password, options: { data: { role: 'lender', full_name: 'Walk In', company_name: 'Claimed Bank' } } })
+      if (su.error || !su.data.session) {
+        ok('the sign-in service refuses a self-made account outright', !!su.error, su.error ? su.error.message : 'an account was made but not signed in')
+      } else {
+        const uid = su.data.user.id
+        const prof = await one(db.from('profiles').select('role').eq('id', uid).single())
+        ok('the account starts as a builder, whatever it asked to be', prof.role === 'borrower', prof.role)
+        const claimed = await one(db.from('lenders').select('profile_id').eq('email', 'walk-in@rig.test').single())
+        ok('it is not joined to the lender record that has the same email address', claimed.profile_id == null, String(claimed.profile_id))
+        const mine = createClient(sb.url, sb.anon, { auth: { persistSession: false }, global: { headers: { Authorization: `Bearer ${su.data.session.access_token}` } } })
+        const seen = []
+        for (const table of ['projects', 'lenders', 'borrowers', 'draw_requests', 'draw_payments', 'fee_accruals', 'fee_invoices', 'inspections', 'documents', 'job_runs', 'wallet_turns', 'funding_requests']) {
+          const q = await mine.from(table).select('*', { count: 'exact', head: true })
+          if (!q.error && q.count) seen.push(`${table}:${q.count}`)
+        }
+        const others = await mine.from('profiles').select('id')
+        ok('it can read no loan, lender, builder, draw, payment, fee or document, and no profile but its own', seen.length === 0 && (others.data || []).every(x => x.id === uid), seen.join(' ') || 'nothing')
+        const up = await mine.from('profiles').update({ role: 'lender' }).eq('id', uid).select()
+        const after = await one(db.from('profiles').select('role').eq('id', uid).single())
+        ok('and cannot make itself a lender afterwards', after.role === 'borrower', `${after.role}; ${up.error ? up.error.message.slice(0, 80) : (up.data || []).length + ' rows changed'}`)
+      }
+      const signup = await (await fetch(APP + '/signup', { headers: { Connection: 'close' } })).text()
+      const login = await (await fetch(APP + '/login', { headers: { Connection: 'close' } })).text()
+      ok('the site offers no form to make an account: the page says accounts are by invitation', /Accounts are by invitation/.test(signup) && !/Create Account|type="password"/.test(signup) && !/Sign up</.test(login) && /by invitation/.test(login))
+    }
+
+    // ── 15. Scheduled jobs leave a record; the ledger wallet running low ──────
+    if (want('15')) {
+      console.log('\n15. A scheduled job that stops is noticed, and so is BuildChain\'s ledger wallet running low')
+      const toOwner = from => mail.slice(from).filter(m => /admin@rig\.test/.test(m.to))
+      const started = Date.now() - 5000
+      await cron()
+      await (await fetch(APP + '/api/cron/billing', { headers: { Authorization: `Bearer ${CRON_SECRET}`, Connection: 'close' } })).json()
+      let runs = await one(db.from('job_runs').select('*'))
+      const run = j => runs.find(x => x.job === j) || {}
+      ok('each scheduled job writes down that it ran', new Date(run('daily').ran_at || 0).getTime() > started && new Date(run('billing').ran_at || 0).getTime() > started, runs.map(x => `${x.job} ${x.ran_at}`).join(' | '))
+
+      let m0 = mail.length
+      const asScheduler = path => fetch(APP + path, { headers: { 'User-Agent': 'vercel-cron/1.0', Connection: 'close' } }).then(x => x.json())
+      const stranger = await (await fetch(APP + '/api/cron/daily', { headers: { Connection: 'close' } })).json()
+      await sleep(1500)
+      const noStranger = toOwner(m0).length
+      const r1 = await asScheduler('/api/cron/daily')
+      await asScheduler('/api/cron/daily')
+      for (let i = 0; i < 8 && !toOwner(m0).length; i++) await sleep(1000)
+      await sleep(1500)
+      const told1 = toOwner(m0).filter(x => /daily check is not running/.test(x.subject))
+      ok('the scheduler calling without the right secret runs nothing, and the owner is told once, not each time',
+        stranger.reconcile === 'skipped' && noStranger === 0 && r1.reconcile === 'skipped' && told1.length === 1, `${told1.length} emails; ${toOwner(m0).map(x => x.subject).join(' | ')}`)
+
+      await one(db.from('job_runs').update({ ran_at: new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString() }).eq('job', 'daily').select())
+      const front = async () => (await fetch(APP + '/admin', { headers: { Cookie: adminCookie, Connection: 'close' } })).text()
+      const stale = await front()
+      await cron()
+      const fresh = await front()
+      ok('the admin\'s front page says when a scheduled check has stopped, and stops saying it once the check runs',
+        /Scheduled checks are not running/.test(stale) && /daily check last ran/.test(stale) && !/Scheduled checks are not running/.test(fresh), `${/not running/.test(stale)} then ${/not running/.test(fresh)}`)
+
+      if (regularKey) {
+        const hist = await client.request({ command: 'account_tx', account: bc.address, limit: 60 })
+        const own = hist.result.transactions.map(x => x.tx_json || x.tx || {}).filter(x => x.Account === bc.address && x.TransactionType !== 'SetRegularKey')
+        const byApp = own.filter(x => x.SigningPubKey === regularKey.publicKey)
+        ok('with a replaceable key, the app signed BuildChain\'s transactions with that key and never held the wallet\'s own', byApp.length > 0, `${byApp.length} of the last ${own.length} by the replaceable key`)
+      }
+
+      // Run the wallet down to almost nothing it can spend. (Last: the app cannot do much after this.)
+      const before = await cron()
+      const info = (await client.request({ command: 'account_info', account: bc.address, ledger_index: 'validated' })).result.account_data
+      const led = (await client.request({ command: 'server_info' })).result.info.validated_ledger
+      const spare = Number(info.Balance) / 1e6 - (Number(led.reserve_base_xrp) + Number(led.reserve_inc_xrp) * Number(info.OwnerCount || 0))
+      if (spare > 0.35) await ledgerSend(bc, { TransactionType: 'Payment', Account: bc.address, Destination: bank.address, Amount: xrpToDrops((spare - 0.3).toFixed(6)) })
+      m0 = mail.length
+      await sleep(5000)
+      const low = await cron()
+      const said = (low.reconcile.problems || []).filter(x => /ledger wallet is running low/.test(x))
+      for (let i = 0; i < 8 && !toOwner(m0).length; i++) await sleep(1000)
+      ok('the daily check says when BuildChain\'s ledger wallet is running low, and emails the owner',
+        !(before.reconcile.problems || []).some(x => /running low/.test(x)) && said.length === 1 && said[0].includes(bc.address) && toOwner(m0).some(x => /needs attention/.test(x.subject) && /running low/.test(x.html)),
+        `${spare.toFixed(2)} XRP spare before; ${said[0] || JSON.stringify(low.reconcile.problems)}`)
     }
   } finally {
     await stop()
